@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.venv*/
+/ptc
+dist/
+
+# Local planning notes, raw measurements and research scratch (venvs, downloaded projects).
+/PLAN.md
+/AGENTS.md
+/.measure-*.json
+/research/*
+!/research/matrix/
+/research/matrix/*
+!/research/matrix/setup_matrix.py
+!/research/matrix/run_matrix.sh

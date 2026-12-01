@@ -1,0 +1,586 @@
+"""pytestcache (ptc) subprocess tracer — stdlib only, Python 3.9+.
+
+Loaded via PYTHONPATH bootstrap dir before any existing sitecustomize.
+Chains to any downstream sitecustomize on sys.path.
+"""
+import atexit
+import errno
+import importlib.machinery
+import importlib.util
+import ipaddress
+import json
+import os
+import shutil
+import socket
+import sys
+import tempfile
+import threading
+import time
+import uuid
+
+
+def _ptc_chain_sitecustomize():
+    self_dir = os.path.realpath(os.path.dirname(__file__))
+    search = []
+    for entry in sys.path:
+        try:
+            target = entry if entry else "."
+            if os.path.realpath(target) == self_dir:
+                continue
+        except OSError:
+            continue
+        search.append(entry)
+    spec = importlib.machinery.PathFinder.find_spec("sitecustomize", search)
+    if spec is None or spec.loader is None:
+        return
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["sitecustomize"] = mod
+    spec.loader.exec_module(mod)
+
+
+def _ptc_install_subproc_tracer():
+    if os.environ.get("PTC_SUBPROC_ACTIVE") != "1":
+        return
+    subproc_dir = os.environ.get("PTC_SUBPROC_DIR", "")
+    subproc_file = os.environ.get("PTC_SUBPROC_FILE", "")
+    subproc_slug = os.environ.get("PTC_SUBPROC_SLUG", "")
+    if not subproc_dir or not subproc_file or not subproc_slug:
+        return
+
+    try:
+        import _socket as _raw_socket
+    except ImportError:
+        _raw_socket = socket
+
+    repo_root = os.path.realpath(os.environ.get("PTC_REPO_ROOT", os.getcwd()))
+    runtime_dir = os.path.realpath(os.environ.get("PTC_RUNTIME_DIR", "")) if os.environ.get("PTC_RUNTIME_DIR") else ""
+    record_dir = os.path.realpath(os.environ.get("PTC_RECORD_DIR", "")) if os.environ.get("PTC_RECORD_DIR") else ""
+    ignored_env = os.environ.get("PTC_SUBPROC_IGNORED_PREFIXES", "")
+    ignored_prefixes = []
+    for p in [tempfile.gettempdir(), runtime_dir, record_dir, subproc_dir] + (ignored_env.split(os.pathsep) if ignored_env else []):
+        if p:
+            ignored_prefixes.append(os.path.realpath(p))
+    ignored_segments = ("/__pycache__/", "/.pytest_cache/", "/.git/", "/.venv/", "/venv/", "/site-packages/")
+    ignored_env_keys = frozenset({
+        "PYTEST_CURRENT_TEST",
+        "PYTEST_XDIST_WORKER",
+        "PYTEST_DEBUG_TEMPROOT",
+        "PYTHONPATH",
+    })
+
+    py_reals = set()
+    raw_reals = os.environ.get("PTC_SUBPROC_PY_REALS", "")
+    for p in raw_reals.split(os.pathsep):
+        if p:
+            py_reals.add(os.path.realpath(p))
+    if sys.executable:
+        py_reals.add(os.path.realpath(sys.executable))
+
+    token = "%d.%d.%s" % (os.getpid(), time.time_ns(), uuid.uuid4().hex[:8])
+    start_path = os.path.join(subproc_dir, "%s.%s.start" % (subproc_slug, token))
+    done_path = os.path.join(subproc_dir, "%s.%s.done.json" % (subproc_slug, token))
+    try:
+        os.makedirs(subproc_dir, exist_ok=True)
+        with open(start_path, "w", encoding="utf-8") as fh:
+            fh.write("1")
+    except OSError:
+        return
+
+    lock = threading.Lock()
+    in_hook = threading.local()
+    probing = threading.local()
+    done_flag = [False]
+    state = {
+        "reads": set(),
+        "outputs": set(),
+        "env_reads": set(),
+        "uncacheable": set(),
+        "loopback": set(),
+        "closed_ports": set(),
+        "unresolved": set(),
+        "python_spawns": 0,
+    }
+
+    orig_getitem = os._Environ.__getitem__
+    orig_contains = os._Environ.__contains__
+    orig_iter = os._Environ.__iter__
+    orig_getaddrinfo = socket.getaddrinfo
+    env_names_key = "ptc:env-names"
+    resolve_lock = threading.Lock()
+    resolve_observed = {}
+    resolve_in_wrapper = threading.local()
+
+    af_unix = getattr(socket, "AF_UNIX", None)
+    eai_noname = getattr(socket, "EAI_NONAME", None)
+    eai_nodata = getattr(socket, "EAI_NODATA", None)
+    name_res_events = frozenset({"socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr"})
+    sock_addr_events = frozenset({"socket.bind", "socket.sendto", "socket.sendmsg"})
+
+    def is_under(path, prefix):
+        return path == prefix or path.startswith(prefix + os.sep)
+
+    def is_ignored_path(abs_path):
+        for pref in ignored_prefixes:
+            if pref and not is_under(repo_root, pref) and is_under(abs_path, pref):
+                return True
+        slash = "/" + abs_path.replace(os.sep, "/") + "/"
+        for seg in ignored_segments:
+            if seg in slash:
+                return True
+        if abs_path.endswith((".pyc", ".pyo")):
+            return True
+        return False
+
+    def is_repo_path(abs_path):
+        return is_under(abs_path, repo_root) and not is_ignored_path(abs_path)
+
+    def rel_repo(abs_path):
+        return os.path.relpath(abs_path, repo_root).replace(os.sep, "/")
+
+    def to_path_str(val):
+        if val is None or isinstance(val, int):
+            return None
+        try:
+            p = os.fspath(val)
+        except TypeError:
+            return None
+        if isinstance(p, bytes):
+            try:
+                p = os.fsdecode(p)
+            except Exception:
+                return None
+        if not isinstance(p, str) or not p:
+            return None
+        return p
+
+    def is_write_open(mode, flags):
+        if isinstance(mode, str) and any(c in mode for c in ("w", "a", "x", "+")):
+            return True
+        if isinstance(flags, int):
+            write_mask = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+            if flags & write_mask:
+                return True
+        return False
+
+    def is_stdlib_loader_caller():
+        try:
+            frame = sys._getframe(2)
+        except (ValueError, AttributeError):
+            return False
+        while frame is not None:
+            fn = frame.f_code.co_filename.replace("\\", "/")
+            if "importlib" in fn:
+                return True
+            if fn and not fn.startswith("<") and is_repo_path(os.path.realpath(fn)):
+                return False
+            frame = frame.f_back
+        return False
+
+    def is_session_python(executable, env_arg=None):
+        exe = to_path_str(executable)
+        if not exe:
+            return False
+        if os.path.sep in exe or (os.altsep and os.altsep in exe):
+            resolved = os.path.realpath(exe)
+        else:
+            search_path = None
+            if isinstance(env_arg, dict):
+                search_path = env_arg.get("PATH") or env_arg.get(b"PATH")
+                if isinstance(search_path, bytes):
+                    search_path = os.fsdecode(search_path)
+            found = shutil.which(exe, path=search_path)
+            if not found:
+                return False
+            resolved = os.path.realpath(found)
+        return resolved in py_reals
+
+    def is_loopback_host(host):
+        if isinstance(host, bytes):
+            try:
+                host = host.decode("ascii")
+            except UnicodeDecodeError:
+                return False
+        if not isinstance(host, str):
+            return False
+        h = host.strip()
+        if not h:
+            return False
+        if h.endswith("."):
+            h = h[:-1]
+        if h.lower() == "localhost":
+            return True
+        try:
+            ip = ipaddress.ip_address(h)
+        except ValueError:
+            return False
+        if ip.is_loopback:
+            return True
+        mapped = getattr(ip, "ipv4_mapped", None)
+        return mapped is not None and mapped.is_loopback
+
+    def canonical_loopback(host, family):
+        if isinstance(host, bytes):
+            try:
+                host = host.decode("ascii")
+            except UnicodeDecodeError:
+                return None
+        if not isinstance(host, str):
+            return None
+        h = host.strip()
+        if not h or "%" in h:
+            return None
+        if h.endswith("."):
+            h = h[:-1]
+        if h.lower() == "localhost":
+            return "::1" if family == socket.AF_INET6 else "127.0.0.1"
+        try:
+            ip = ipaddress.ip_address(h)
+        except ValueError:
+            return None
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped is not None and mapped.is_loopback:
+            return str(mapped)
+        if not ip.is_loopback:
+            return None
+        if isinstance(ip, ipaddress.IPv6Address):
+            return "::1"
+        return str(ip)
+
+    def connect_target(args):
+        if not args:
+            return None
+        sock = args[0]
+        try:
+            family = sock.family
+        except Exception:
+            return None
+        if family not in (socket.AF_INET, socket.AF_INET6):
+            return None
+        addr = args[1] if len(args) > 1 else None
+        if not isinstance(addr, tuple) or len(addr) < 2:
+            return None
+        host = canonical_loopback(addr[0], family)
+        if host is None:
+            return None
+        port = addr[1]
+        if isinstance(port, bool) or not isinstance(port, int) or port < 0 or port > 65535:
+            return None
+        if ":" not in host:
+            family = socket.AF_INET
+        return (family, host, port)
+
+    def probe_is_refused(family, host, port):
+        import select
+        if getattr(probing, "depth", 0):
+            return False
+        probing.depth = 1
+        try:
+            try:
+                raw = _raw_socket.socket(family, _raw_socket.SOCK_STREAM)
+                if isinstance(raw, int):
+                    owned = socket.socket(family, socket.SOCK_STREAM, fileno=raw)
+                    connector, fd = owned, owned.fileno()
+                else:
+                    connector, fd, owned = raw, raw.fileno(), raw
+            except (OSError, TypeError, ValueError, AttributeError):
+                return False
+            try:
+                connector.setblocking(False)
+                err = None
+                try:
+                    connector.connect((host, port))
+                except OSError as exc:
+                    err = exc.errno
+                einprog = getattr(errno, "EINPROGRESS", 115)
+                ealready = getattr(errno, "EALREADY", 114)
+                ewould = getattr(errno, "EWOULDBLOCK", errno.EAGAIN)
+                eisconn = getattr(errno, "EISCONN", 106)
+                if err is None or err in (einprog, ealready, ewould, errno.EAGAIN):
+                    _, writable, _ = select.select([], [fd], [], 0.05)
+                    if not writable:
+                        return False
+                    err = owned.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                if err in (0, eisconn):
+                    return False
+                return err == errno.ECONNREFUSED
+            except OSError:
+                return False
+            finally:
+                try:
+                    owned.close()
+                except OSError:
+                    pass
+        finally:
+            probing.depth = 0
+
+    def is_noname(exc):
+        if not isinstance(exc, OSError):
+            return False
+        if eai_noname is not None and exc.errno == eai_noname:
+            return True
+        if eai_nodata is not None and exc.errno == eai_nodata:
+            return True
+        return False
+
+    def host_of_getaddrinfo(args):
+        if not args:
+            return None
+        h = args[0]
+        if isinstance(h, bytes):
+            try:
+                h = h.decode("ascii")
+            except UnicodeDecodeError:
+                return None
+        if not isinstance(h, str) or not h.strip():
+            return None
+        return h.strip()
+
+    def wrapped_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        depth = getattr(resolve_in_wrapper, "depth", 0)
+        resolve_in_wrapper.depth = depth + 1
+        try:
+            try:
+                result = orig_getaddrinfo(host, port, family, type, proto, flags)
+            except OSError as exc:
+                name = host_of_getaddrinfo((host,))
+                if name and not is_loopback_host(name):
+                    noname = is_noname(exc)
+                    with resolve_lock:
+                        resolve_observed[name] = noname
+                    with lock:
+                        if noname:
+                            state["unresolved"].add("unresolved:" + name)
+                        else:
+                            state["uncacheable"].add("socket.getaddrinfo")
+                raise
+            name = host_of_getaddrinfo((host,))
+            if name and not is_loopback_host(name):
+                with resolve_lock:
+                    resolve_observed[name] = False
+                with lock:
+                    state["uncacheable"].add("socket.getaddrinfo")
+            return result
+        finally:
+            resolve_in_wrapper.depth = depth
+
+    def should_record_env_key(key):
+        if not isinstance(key, (str, bytes)):
+            return None
+        k = os.fsdecode(key) if isinstance(key, bytes) else key
+        if not k or k in ignored_env_keys or k.startswith("PTC_") or k.startswith("PYTESTCACHE_"):
+            return None
+        return k
+
+    def decode_env_key(key):
+        if isinstance(key, bytes):
+            return os.fsdecode(key)
+        return key if isinstance(key, str) else None
+
+    def is_active_env_iter_key(key, decoded=None):
+        dk = decoded if decoded is not None else decode_env_key(key)
+        if dk is None:
+            return False
+        stack = getattr(in_hook, "iter_stack", None)
+        if stack:
+            for slot in reversed(stack):
+                if slot[0] is not None and decode_env_key(slot[0]) == dk:
+                    slot[0] = None
+                    return True
+        pending = getattr(in_hook, "pending_listing", None)
+        if pending is not None:
+            keys, idx = pending
+            if idx < len(keys) and decode_env_key(keys[idx]) == dk:
+                idx += 1
+                in_hook.pending_listing = (keys, idx) if idx < len(keys) else None
+                return True
+            in_hook.pending_listing = None
+        return False
+
+    def env_enum_iter(self):
+        stack = getattr(in_hook, "iter_stack", None)
+        if stack is None:
+            stack = []
+            in_hook.iter_stack = stack
+        slot = [None]
+        unconsumed = []
+        completed = False
+        stack.append(slot)
+        try:
+            for k in orig_iter(self):
+                slot[0] = k
+                yield k
+                if slot[0] is not None:
+                    unconsumed.append(slot[0])
+                    slot[0] = None
+            completed = True
+        finally:
+            if stack and stack[-1] is slot:
+                stack.pop()
+            elif slot in stack:
+                stack.remove(slot)
+            if completed and unconsumed:
+                in_hook.pending_listing = (unconsumed, 0)
+
+    def wrapped_iter(self):
+        if done_flag[0] or getattr(in_hook, "active", False):
+            return orig_iter(self)
+        with lock:
+            state["env_reads"].add(env_names_key)
+        in_hook.pending_listing = None
+        return env_enum_iter(self)
+
+    def wrapped_getitem(self, key):
+        if done_flag[0] or getattr(in_hook, "active", False):
+            return orig_getitem(self, key)
+        k = should_record_env_key(key)
+        if k is not None and not is_active_env_iter_key(key, k):
+            with lock:
+                state["env_reads"].add(k)
+        return orig_getitem(self, key)
+
+    def wrapped_contains(self, key):
+        if done_flag[0] or getattr(in_hook, "active", False):
+            return orig_contains(self, key)
+        k = should_record_env_key(key)
+        if k is not None:
+            in_hook.pending_listing = None
+            with lock:
+                state["env_reads"].add(k)
+        return orig_contains(self, key)
+
+    def audit_hook(event, args):
+        if done_flag[0] or getattr(probing, "depth", 0):
+            return
+        if event in ("subprocess.Popen", "os.posix_spawn"):
+            exe = args[0] if args else None
+            env_arg = args[3] if (event == "subprocess.Popen" and len(args) > 3) else (args[2] if (event == "os.posix_spawn" and len(args) > 2) else None)
+            if is_session_python(exe, env_arg):
+                with lock:
+                    state["python_spawns"] += 1
+            else:
+                with lock:
+                    state["uncacheable"].add(event)
+            return
+        if event in ("os.system", "os.fork") or event.startswith("os.exec"):
+            with lock:
+                state["uncacheable"].add(event)
+            return
+        if event == "socket.connect":
+            target = connect_target(args)
+            if target is None:
+                with lock:
+                    state["uncacheable"].add(event)
+                return
+            with lock:
+                state["loopback"].add(target)
+            return
+        if event in name_res_events:
+            host = args[0] if args else None
+            if isinstance(host, bytes):
+                try:
+                    host = host.decode("ascii")
+                except UnicodeDecodeError:
+                    host = None
+            if not is_loopback_host(host):
+                if event == "socket.getaddrinfo" and getattr(resolve_in_wrapper, "depth", 0):
+                    return
+                if event == "socket.getaddrinfo" and isinstance(host, str):
+                    with resolve_lock:
+                        obs = resolve_observed.get(host, False)
+                    if obs:
+                        return
+                with lock:
+                    state["uncacheable"].add(event)
+            return
+        if event in sock_addr_events:
+            if not (af_unix is not None and args and getattr(args[0], "family", None) == af_unix):
+                with lock:
+                    state["uncacheable"].add(event)
+            return
+        if event not in ("open", "os.listdir", "os.scandir"):
+            return
+        if getattr(in_hook, "active", False):
+            return
+        in_hook.active = True
+        try:
+            if not args:
+                return
+            if event in ("os.listdir", "os.scandir") and is_stdlib_loader_caller():
+                return
+            raw_path = args[0]
+            if event in ("os.listdir", "os.scandir") and raw_path is None:
+                raw_path = "."
+            path_str = to_path_str(raw_path)
+            if not path_str:
+                return
+            abs_path = os.path.realpath(path_str)
+            if not is_repo_path(abs_path):
+                return
+            with lock:
+                if event == "open":
+                    mode = args[1] if len(args) > 1 else None
+                    flags = args[2] if len(args) > 2 else None
+                    if abs_path not in state["reads"] and abs_path not in state["outputs"]:
+                        if is_write_open(mode, flags):
+                            state["outputs"].add(abs_path)
+                        else:
+                            state["reads"].add(abs_path)
+                else:
+                    if abs_path not in state["outputs"]:
+                        state["reads"].add(abs_path)
+        finally:
+            in_hook.active = False
+
+    def finish_record():
+        done_flag[0] = True
+        for key in list(state["loopback"]):
+            family, host, port = key
+            if probe_is_refused(family, host, port):
+                tok = "closed:[%s]:%s" % (host, port) if ":" in host else "closed:%s:%s" % (host, port)
+                state["closed_ports"].add(tok)
+            else:
+                state["uncacheable"].add("socket.connect")
+
+        imported = set()
+        for mod in list(sys.modules.values()):
+            fn = getattr(mod, "__file__", None) if mod is not None else None
+            if not fn:
+                continue
+            abs_fn = os.path.realpath(fn)
+            if is_repo_path(abs_fn):
+                imported.add(rel_repo(abs_fn))
+
+        reads = state["reads"] - state["outputs"]
+        rec = {
+            "file": subproc_file,
+            "pid": os.getpid(),
+            "token": token,
+            "pythonSpawns": state["python_spawns"],
+            "reads": sorted(rel_repo(p) for p in reads if is_repo_path(p)),
+            "outputs": sorted(rel_repo(p) for p in state["outputs"] if is_repo_path(p)),
+            "envReads": sorted(state["env_reads"]),
+            "importedModules": sorted(imported),
+            "closedPorts": sorted(state["closed_ports"]),
+            "unresolvedHosts": sorted(state["unresolved"]),
+            "uncacheableReasons": sorted(state["uncacheable"]),
+        }
+        tmp = done_path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(rec, fh)
+            os.replace(tmp, done_path)
+        except OSError:
+            pass
+
+    socket.getaddrinfo = wrapped_getaddrinfo
+    os._Environ.__getitem__ = wrapped_getitem
+    os._Environ.__contains__ = wrapped_contains
+    os._Environ.__iter__ = wrapped_iter
+    sys.addaudithook(audit_hook)
+    atexit.register(finish_record)
+    # Keep closure references anchored even if sys.modules["sitecustomize"] is replaced.
+    sys._ptc_subproc_tracer = finish_record
+
+
+_ptc_install_subproc_tracer()
+_ptc_chain_sitecustomize()

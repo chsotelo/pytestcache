@@ -1,0 +1,62 @@
+name: release
+
+# Pushing a tag such as v1.2.3 runs the tests across a Python x pytest matrix on Linux,
+# builds the release archives, and attaches them to a GitHub release.
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.11", "3.12", "3.13"]
+        pytest-spec: ["pytest>=7.4,<7.5", "pytest>=8,<9", "pytest>=9,<10"]
+        exclude:
+          - python-version: "3.9"
+            pytest-spec: "pytest>=9,<10"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Provision venv
+        run: |
+          python -m venv .venv-ci
+          .venv-ci/bin/python -m pip install "${{ matrix.pytest-spec }}" pytest-xdist
+
+      - name: Vet and test
+        env:
+          PTC_E2E_VENV: ${{ github.workspace }}/.venv-ci
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build artifacts
+        run: ./scripts/release.sh "$GITHUB_REF_NAME"
+
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/checksums.txt --generate-notes

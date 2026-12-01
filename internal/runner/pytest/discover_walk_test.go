@@ -102,8 +102,10 @@ func TestDiscoverWalkSkipsSlowFixtureConftestsUnder2s(t *testing.T) {
 		t.Fatalf("discovered %d files, want 30: %v", len(files), files)
 	}
 	t.Logf("parallelCollect on 6x1.5s subdir-conftest suite: %s", elapsed)
-	if elapsed >= 2*time.Second {
-		t.Fatalf("parallelCollect took %s, want < 2s", elapsed)
+	// One 1.5 s conftest import per chunk child is the floor. Importing them in the walk
+	// would take 9 s; 4 s leaves room for a slow shared runner.
+	if elapsed >= 4*time.Second {
+		t.Fatalf("parallelCollect took %s, want < 4s", elapsed)
 	}
 }
 

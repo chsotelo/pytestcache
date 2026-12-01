@@ -784,6 +784,41 @@ def _resolve_was_observed(host):
         return host in _RESOLVE_OBSERVED and _RESOLVE_OBSERVED[host]
 
 
+def _stdlib_posix_spawn_code():
+    """Code object of subprocess.Popen._posix_spawn, or None if it has none."""
+    try:
+        import subprocess
+        meth = subprocess.Popen._posix_spawn
+    except (ImportError, AttributeError):
+        return None
+    return getattr(meth, "__code__", None)
+
+
+_STDLIB_POSIX_SPAWN_CODE = _stdlib_posix_spawn_code()
+
+
+def _posix_spawn_from_subprocess_popen():
+    """True when this os.posix_spawn was raised by the stdlib Popen method.
+
+    Identity with subprocess.Popen._posix_spawn.__code__. That method runs
+    only after the subprocess.Popen audit event for the same child, so the
+    spawn was already counted. A same-named function elsewhere does not match.
+    No attribute, or a frame that cannot be read: the caller counts the event.
+    """
+    want = _STDLIB_POSIX_SPAWN_CODE
+    if want is None:
+        return False
+    try:
+        frame = sys._getframe(1)
+    except ValueError:
+        return False
+    while frame is not None:
+        if frame.f_code is want:
+            return True
+        frame = frame.f_back
+    return False
+
+
 def _audit_hook(event, args):
     # A probe sets this before its own connect. Returning here is what stops
     # the probe from recording itself and from recursing into another probe.
@@ -804,6 +839,11 @@ def _audit_hook(event, args):
         _note_loopback_connect(_get_ctx(), target)
         return
     if event in ("subprocess.Popen", "os.posix_spawn"):
+        # Popen raises subprocess.Popen and, on the posix_spawn path, also
+        # os.posix_spawn from subprocess._posix_spawn. One child, one count.
+        # Origin unknown: count, so a child with no done record stays untraced.
+        if event == "os.posix_spawn" and _posix_spawn_from_subprocess_popen():
+            return
         exe = args[0] if args else None
         env_arg = None
         if event == "subprocess.Popen" and len(args) > 3:

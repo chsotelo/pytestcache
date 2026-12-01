@@ -448,10 +448,37 @@ def _ptc_install_subproc_tracer():
                 state["env_reads"].add(k)
         return orig_contains(self, key)
 
+    def stdlib_posix_spawn_code():
+        try:
+            import subprocess
+            meth = subprocess.Popen._posix_spawn
+        except (ImportError, AttributeError):
+            return None
+        return getattr(meth, "__code__", None)
+
+    spawn_code = stdlib_posix_spawn_code()
+
+    def posix_spawn_from_subprocess_popen():
+        # Identity with subprocess.Popen._posix_spawn.__code__. Already counted
+        # as subprocess.Popen. Missing attribute: never skip.
+        if spawn_code is None:
+            return False
+        try:
+            frame = sys._getframe(1)
+        except ValueError:
+            return False
+        while frame is not None:
+            if frame.f_code is spawn_code:
+                return True
+            frame = frame.f_back
+        return False
+
     def audit_hook(event, args):
         if done_flag[0] or getattr(probing, "depth", 0):
             return
         if event in ("subprocess.Popen", "os.posix_spawn"):
+            if event == "os.posix_spawn" and posix_spawn_from_subprocess_popen():
+                return
             exe = args[0] if args else None
             env_arg = args[3] if (event == "subprocess.Popen" and len(args) > 3) else (args[2] if (event == "os.posix_spawn" and len(args) > 2) else None)
             if is_session_python(exe, env_arg):

@@ -236,3 +236,144 @@ def test_existing_sitecustomize_chains():
 		t.Fatalf("expected chained sitecustomize test cached, got:\n%s", out2.String())
 	}
 }
+
+func TestPythonSubprocessPosixSpawnPathCountedOnce(t *testing.T) {
+	py := findMatrixPython(t, "3.11")
+	if py == "" {
+		py = findPython312PlusWithPytest(t)
+	}
+	if py == "" {
+		t.Skip("skipping posix_spawn subprocess test: no python with pytest found")
+	}
+
+	proj := resolveRealPath(t.TempDir())
+	write := func(rel, src string) {
+		t.Helper()
+		p := filepath.Join(proj, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ageTestFile(t, p)
+	}
+
+	write("pyproject.toml", "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n")
+	write("ptc.json", `{"isolate": true, "revalidateRate": 0}`)
+	write("data/spawn.txt", "spawn-1\n")
+	write("data/nested.txt", "nested-1\n")
+
+	// close_fds=False is the path that calls os.posix_spawn after the
+	// subprocess.Popen audit event. One child, one count.
+	write("tests/test_closefds.py", `import subprocess, sys
+
+def test_reads_through_posix_spawn_path():
+    res = subprocess.run(
+        [sys.executable, "-c", "print(open('data/spawn.txt').read().strip())"],
+        capture_output=True, text=True, check=True, close_fds=False,
+    )
+    assert res.stdout.strip() == "spawn-1"
+`)
+
+	write("tests/test_nested_closefds.py", `import subprocess, sys
+
+def test_child_also_uses_posix_spawn_path():
+    inner = "print(open('data/nested.txt').read().strip())"
+    outer = (
+        "import subprocess, sys; "
+        "r = subprocess.run([sys.executable, '-c', %r], capture_output=True, text=True, check=True, close_fds=False); "
+        "print(r.stdout.strip())"
+    ) % inner
+    res = subprocess.run([sys.executable, "-c", outer], capture_output=True, text=True, check=True, close_fds=False)
+    assert res.stdout.strip() == "nested-1"
+`)
+
+	write("tests/test_sigkill_closefds.py", `import subprocess, sys
+
+def test_killed_child_on_posix_spawn_path():
+    res = subprocess.run(
+        [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"],
+        close_fds=False,
+    )
+    assert res.returncode != 0
+`)
+
+	// A direct os.posix_spawn is not a Popen, so it is counted as its own spawn.
+	// os.environ carries the tracer's PYTHONPATH: the child is traced, one
+	// done record arrives, and the file is cached. An empty env does not
+	// carry the tracer, so no done record arrives and the file stays
+	// uncacheable (subprocess.untraced). Both are the behaviour before this fix.
+	write("tests/test_direct_posix_spawn.py", `import os, sys
+
+def test_direct_posix_spawn_reaped():
+    assert hasattr(os, "posix_spawn")
+    pid = os.posix_spawn(sys.executable, [sys.executable, "-c", "print('ok')"], os.environ)
+    waited, status = os.waitpid(pid, 0)
+    assert waited == pid
+    assert os.waitstatus_to_exitcode(status) == 0
+`)
+	write("tests/test_direct_posix_spawn_empty.py", `import os, sys
+
+def test_direct_posix_spawn_empty_env():
+    assert hasattr(os, "posix_spawn")
+    pid = os.posix_spawn(sys.executable, [sys.executable, "-c", "print('ok')"], {})
+    waited, _status = os.waitpid(pid, 0)
+    assert waited == pid
+`)
+
+	t.Setenv("PYTESTCACHE_DIR", t.TempDir())
+	t.Setenv("PYTESTCACHE_CONFIG_DIR", t.TempDir())
+	t.Setenv("VIRTUAL_ENV", filepath.Dir(filepath.Dir(py)))
+
+	runOnce := func() (string, int) {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		code, err := New().RunTests(context.Background(), RunOptions{
+			WorkDir:         proj,
+			NoRevalidate:    true,
+			SkipCompatCheck: true,
+			Stdout:          &out,
+			Stderr:          &errBuf,
+		})
+		if err != nil {
+			t.Fatalf("RunTests failed (code=%d, err=%v)\nstdout:\n%s\nstderr:\n%s", code, err, out.String(), errBuf.String())
+		}
+		return out.String(), code
+	}
+
+	out1, code1 := runOnce()
+	if code1 != 0 || !strings.Contains(out1, "[ptc: 0 cached + 5 run]") {
+		t.Fatalf("expected cold 0 cached + 5 run (code=%d), got:\n%s", code1, out1)
+	}
+
+	out2, code2 := runOnce()
+	if code2 != 0 {
+		t.Fatalf("warm run failed (code=%d):\n%s", code2, out2)
+	}
+	for _, cached := range []string{"test_closefds.py", "test_nested_closefds.py", "test_direct_posix_spawn.py"} {
+		if !strings.Contains(out2, cached+" . (cached)") {
+			t.Fatalf("expected %s cached, got:\n%s", cached, out2)
+		}
+	}
+	for _, uncached := range []string{"test_sigkill_closefds.py", "test_direct_posix_spawn_empty.py"} {
+		if strings.Contains(out2, uncached+" . (cached)") {
+			t.Fatalf("expected %s never cached, got:\n%s", uncached, out2)
+		}
+	}
+	if !strings.Contains(out2, "[ptc: 3 cached + 2 run]") {
+		t.Fatalf("expected 3 cached + 2 run, got:\n%s", out2)
+	}
+
+	write("data/spawn.txt", "spawn-2\n")
+	outEdit, codeEdit := runOnce()
+	if codeEdit != 1 {
+		t.Fatalf("expected exit 1 after data/spawn.txt changed, got %d\n%s", codeEdit, outEdit)
+	}
+	if strings.Contains(outEdit, "test_closefds.py . (cached)") {
+		t.Fatalf("test_closefds.py must rerun when data/spawn.txt changes, got:\n%s", outEdit)
+	}
+	if !strings.Contains(outEdit, "test_nested_closefds.py . (cached)") {
+		t.Fatalf("test_nested_closefds.py must stay cached, got:\n%s", outEdit)
+	}
+}

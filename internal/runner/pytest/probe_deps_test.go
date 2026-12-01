@@ -304,12 +304,12 @@ def test_unconsumed_gen():
 }
 
 func TestProbeFailClosedUninstrumented(t *testing.T) {
+	// The probe loader only runs on Python < 3.12. RunTests starts Python with a clean
+	// environment, so PTC_PROBE_DEPS cannot force probe mode on a newer interpreter, where
+	// sys.monitoring tracks the assertion-rewritten module per function instead.
 	py := findMatrixPython(t, "3.11")
 	if py == "" {
-		py = findPython312PlusWithPytest(t)
-	}
-	if py == "" {
-		t.Skip("skipping fail-closed probe test: no suitable Python with pytest found")
+		t.Skip("skipping fail-closed probe test: research/matrix/py3.11-pytest* not present")
 	}
 
 	proj := resolveRealPath(t.TempDir())

@@ -207,19 +207,28 @@ def _ptc_install_subproc_tracer():
             resolved = os.path.realpath(found)
         return resolved in py_reals
 
-    def is_loopback_host(host):
+    unspecified_connect_platform_ok = (sys.platform == "darwin" or sys.platform.startswith("linux"))
+    sock_type_mask = ~(getattr(socket, "SOCK_NONBLOCK", 0) | getattr(socket, "SOCK_CLOEXEC", 0))
+
+    def normalize_host_str(host):
         if isinstance(host, bytes):
             try:
                 host = host.decode("ascii")
             except UnicodeDecodeError:
-                return False
+                return None
         if not isinstance(host, str):
-            return False
+            return None
         h = host.strip()
         if not h:
-            return False
+            return None
         if h.endswith("."):
             h = h[:-1]
+        return h or None
+
+    def is_loopback_host(host):
+        h = normalize_host_str(host)
+        if not h:
+            return False
         if h.lower() == "localhost":
             return True
         try:
@@ -231,33 +240,57 @@ def _ptc_install_subproc_tracer():
         mapped = getattr(ip, "ipv4_mapped", None)
         return mapped is not None and mapped.is_loopback
 
-    def canonical_loopback(host, family):
-        if isinstance(host, bytes):
-            try:
-                host = host.decode("ascii")
-            except UnicodeDecodeError:
-                return None
-        if not isinstance(host, str):
-            return None
-        h = host.strip()
+    def is_unspecified_host(host):
+        h = normalize_host_str(host)
         if not h or "%" in h:
-            return None
-        if h.endswith("."):
-            h = h[:-1]
-        if h.lower() == "localhost":
-            return "::1" if family == socket.AF_INET6 else "127.0.0.1"
+            return False
         try:
             ip = ipaddress.ip_address(h)
         except ValueError:
-            return None
+            return False
+        if ip.is_unspecified:
+            return True
         mapped = getattr(ip, "ipv4_mapped", None)
-        if mapped is not None and mapped.is_loopback:
-            return str(mapped)
-        if not ip.is_loopback:
-            return None
-        if isinstance(ip, ipaddress.IPv6Address):
-            return "::1"
-        return str(ip)
+        return mapped is not None and mapped.is_unspecified
+
+    def is_stream_socket(sock):
+        try:
+            stype = getattr(sock, "type", None)
+        except Exception:
+            return False
+        if isinstance(stype, bool) or not isinstance(stype, int):
+            return False
+        return (stype & sock_type_mask) == socket.SOCK_STREAM
+
+    def canonical_connect_host(host, family, is_stream):
+        h = normalize_host_str(host)
+        if not h or "%" in h:
+            return (None, False)
+        if h.lower() == "localhost":
+            return (("::1" if family == socket.AF_INET6 else "127.0.0.1"), True)
+        try:
+            ip = ipaddress.ip_address(h)
+        except ValueError:
+            return (None, False)
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped is not None:
+            if mapped.is_loopback:
+                return (str(mapped), True)
+            if mapped.is_unspecified:
+                if unspecified_connect_platform_ok and is_stream:
+                    return (str(mapped), False)
+                return (None, False)
+        if ip.is_loopback:
+            if isinstance(ip, ipaddress.IPv6Address):
+                return ("::1", True)
+            return (str(ip), True)
+        if ip.is_unspecified:
+            if unspecified_connect_platform_ok and is_stream:
+                if isinstance(ip, ipaddress.IPv6Address):
+                    return ("::", False)
+                return (str(ip), False)
+            return (None, False)
+        return (None, False)
 
     def connect_target(args):
         if not args:
@@ -272,7 +305,7 @@ def _ptc_install_subproc_tracer():
         addr = args[1] if len(args) > 1 else None
         if not isinstance(addr, tuple) or len(addr) < 2:
             return None
-        host = canonical_loopback(addr[0], family)
+        host, is_loopback = canonical_connect_host(addr[0], family, is_stream_socket(sock))
         if host is None:
             return None
         port = addr[1]
@@ -280,7 +313,7 @@ def _ptc_install_subproc_tracer():
             return None
         if ":" not in host:
             family = socket.AF_INET
-        return (family, host, port)
+        return (family, host, port, is_loopback)
 
     def probe_is_refused(family, host, port):
         import select
@@ -403,17 +436,18 @@ def _ptc_install_subproc_tracer():
                 u = "@" + addr[1:] if addr.startswith("\x00") else addr
             else:
                 u = repr(addr) if addr is not None else ""
-            return (trunc_str(u), False, None, u, "")
+            return (trunc_str(u), False, None, None, u, "")
         if isinstance(addr, tuple) and len(addr) >= 2:
             raw_host = addr[0]
             host_str = to_text_arg(raw_host).strip() if raw_host is not None else ""
             port_val = addr[1]
             port = port_val if (isinstance(port_val, int) and not isinstance(port_val, bool) and 0 <= port_val <= 65535) else None
             loopback = is_loopback_host(host_str)
+            local = loopback or is_unspecified_host(host_str)
             addr_str = format_host_port(host_str, port_val) if port is not None else repr(addr)
-            return (trunc_str(addr_str), loopback, port, None, host_str)
+            return (trunc_str(addr_str), loopback, local, port, None, host_str)
         addr_str = trunc_str(repr(addr)) if addr is not None else ""
-        return (addr_str, False, None, None, "")
+        return (addr_str, False, None, None, None, "")
 
     def subproc_info(args):
         exe = to_path_str(args[0]) if args else None
@@ -434,6 +468,7 @@ def _ptc_install_subproc_tracer():
             ev.get("nodeid", ""),
             ev.get("address", ""),
             ev.get("loopback"),
+            ev.get("local"),
             ev.get("executable", ""),
             tuple(ev.get("args") or ()),
             ev.get("detail", ""),
@@ -684,24 +719,29 @@ def _ptc_install_subproc_tracer():
         if event == "socket.connect":
             target = connect_target(args)
             if target is None:
-                addr_str, loopback, _, _, _ = socket_event_info(args)
+                addr_str, loopback, local, _, _, _ = socket_event_info(args)
+                ev = {
+                    "reason": event,
+                    "nodeid": subproc_nodeid,
+                    "address": addr_str,
+                    "loopback": loopback,
+                    "self_bound": False,
+                }
+                if local is not None:
+                    ev["local"] = local
                 with lock:
                     state["uncacheable"].add(event)
-                    add_evidence_locked({
-                        "reason": event,
-                        "nodeid": subproc_nodeid,
-                        "address": addr_str,
-                        "loopback": loopback,
-                        "self_bound": False,
-                    })
+                    add_evidence_locked(ev)
                 return
+            addr_key = (target[0], target[1], target[2])
+            is_loopback = bool(target[3])
             with lock:
-                state["loopback"].add(target)
+                state["loopback"].add(addr_key)
                 if len(state["loopback_events"]) < max_evidence:
-                    dk = (target, subproc_nodeid)
+                    dk = (addr_key, subproc_nodeid)
                     if dk not in state["loopback_ev_seen"]:
                         state["loopback_ev_seen"].add(dk)
-                        state["loopback_events"].append((target, subproc_nodeid, format_host_port(target[1], target[2])))
+                        state["loopback_events"].append((addr_key, subproc_nodeid, format_host_port(target[1], target[2]), is_loopback))
             return
         if event in name_res_events:
             host = args[0] if args else None
@@ -731,7 +771,7 @@ def _ptc_install_subproc_tracer():
             return
         if event in sock_addr_events:
             if event == "socket.bind":
-                addr_str, loopback, port, unix_path, host_str = socket_event_info(args)
+                addr_str, loopback, local, port, unix_path, host_str = socket_event_info(args)
                 sock = args[0] if args else None
                 with lock:
                     resolve_pending_binds_locked()
@@ -741,13 +781,16 @@ def _ptc_install_subproc_tracer():
                         state["uncacheable"].add(event)
                         if port is not None and port > 0:
                             state["bound_ports"].add(port)
-                        ev_dict = add_evidence_locked({
+                        ev = {
                             "reason": event,
                             "nodeid": subproc_nodeid,
                             "address": addr_str,
                             "loopback": loopback,
                             "self_bound": True,
-                        })
+                        }
+                        if local is not None:
+                            ev["local"] = local
+                        ev_dict = add_evidence_locked(ev)
                         if port == 0 and sock is not None:
                             try:
                                 state["pending_binds"].append((weakref.ref(sock), host_str, ev_dict))
@@ -755,16 +798,19 @@ def _ptc_install_subproc_tracer():
                                 pass
                 return
             if not (af_unix is not None and args and getattr(args[0], "family", None) == af_unix):
-                addr_str, loopback, _, _, _ = socket_event_info(args)
+                addr_str, loopback, local, _, _, _ = socket_event_info(args)
+                ev = {
+                    "reason": event,
+                    "nodeid": subproc_nodeid,
+                    "address": addr_str,
+                    "loopback": loopback,
+                    "self_bound": False,
+                }
+                if local is not None:
+                    ev["local"] = local
                 with lock:
                     state["uncacheable"].add(event)
-                    add_evidence_locked({
-                        "reason": event,
-                        "nodeid": subproc_nodeid,
-                        "address": addr_str,
-                        "loopback": loopback,
-                        "self_bound": False,
-                    })
+                    add_evidence_locked(ev)
             return
         if event not in ("open", "os.listdir", "os.scandir"):
             return
@@ -815,13 +861,14 @@ def _ptc_install_subproc_tracer():
                 unclosed.add(key)
         with lock:
             if unclosed:
-                for ev_key, nid, addr_str in list(state["loopback_events"]):
+                for ev_key, nid, addr_str, is_loopback in list(state["loopback_events"]):
                     if ev_key in unclosed:
                         add_evidence_locked({
                             "reason": "socket.connect",
                             "nodeid": nid,
                             "address": addr_str,
-                            "loopback": True,
+                            "loopback": is_loopback,
+                            "local": True,
                             "self_bound": False,
                         })
             bound_ports = state["bound_ports"]

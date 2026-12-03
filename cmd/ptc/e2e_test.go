@@ -1003,6 +1003,10 @@ def test_inet_bind_uncacheable():
 		runClosedLoopbackE2E(t, ptcBin, venvDir, userCfg)
 	})
 
+	t.Run("closed_unspecified_port", func(t *testing.T) {
+		runClosedUnspecifiedE2E(t, ptcBin, venvPy, venvDir, userCfg)
+	})
+
 	t.Run("changed_selects_importers", func(t *testing.T) {
 		runChangedE2E(t, ptcBin, venvDir, userCfg)
 	})
@@ -1643,6 +1647,268 @@ def test_nonloopback_stays_uncacheable():
 	if explainFarJSONCode != 0 || !strings.Contains(explainFarJSON, `"address": "192.0.2.1:9"`) || !strings.Contains(explainFarJSON, `"loopback": false`) {
 		t.Fatalf("explain --json non-loopback unexpected (code=%d):\n%s", explainFarJSONCode, explainFarJSON)
 	}
+}
+
+// runClosedUnspecifiedE2E covers refused connects to 0.0.0.0 and [::] (and
+// verifies that open listeners, bind to 0.0.0.0, and UDP connects stay uncacheable).
+func runClosedUnspecifiedE2E(t *testing.T, ptcBin, venvPy, venvDir, userCfg string) {
+	t.Helper()
+	proj := t.TempDir()
+	writeAgedFile(t, filepath.Join(proj, "pyproject.toml"), "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n")
+	writeAgedFile(t, filepath.Join(proj, "tests", "test_closed_unspec4.py"), `import os
+import socket
+
+def test_refused_unspecified_v4():
+    port = int(os.environ["CLOSED_UNSPEC4_PORT"])
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.connect(("0.0.0.0", port))
+    except ConnectionRefusedError:
+        return
+    finally:
+        sock.close()
+    raise AssertionError("expected connection refused")
+`)
+	writeAgedFile(t, filepath.Join(proj, "tests", "test_open_unspec4.py"), `import os
+import socket
+
+def test_connects_to_listener_v4():
+    port = int(os.environ["CLOSED_UNSPEC4_PORT"])
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(2.0)
+    try:
+        sock.connect(("0.0.0.0", port))
+    finally:
+        sock.close()
+`)
+	writeAgedFile(t, filepath.Join(proj, "tests", "test_bind_unspec4.py"), `import socket
+
+def test_bind_unspecified_uncacheable():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("0.0.0.0", 0))
+    port = srv.getsockname()[1]
+    srv.close()
+    assert port > 0
+`)
+	writeAgedFile(t, filepath.Join(proj, "tests", "test_udp_connect_unspec4.py"), `import os
+import socket
+
+def test_udp_connect_unspecified_uncacheable():
+    port = int(os.environ["CLOSED_UNSPEC4_PORT"])
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("0.0.0.0", port))
+    finally:
+        sock.close()
+`)
+
+	cacheDir := t.TempDir()
+	port4 := freeTCPPort(t, "tcp4", "0.0.0.0:0")
+	env := e2eEnv(venvDir, cacheDir, userCfg, map[string]string{
+		"CLOSED_UNSPEC4_PORT": itoa(port4),
+	})
+
+	// Cold: refused connect to 0.0.0.0:<closed> is stored.
+	out1, code1 := runCmd(t, ptcBin, []string{"pytest", "tests/test_closed_unspec4.py"}, proj, env)
+	if code1 != 0 {
+		t.Fatalf("cold 0.0.0.0 closed-port run failed (%d):\n%s", code1, out1)
+	}
+	assertCachedCounts(t, out1, 0, 1)
+
+	// Second run hits.
+	out2, code2 := runCmd(t, ptcBin, []string{"pytest", "tests/test_closed_unspec4.py"}, proj, env)
+	if code2 != 0 {
+		t.Fatalf("warm 0.0.0.0 closed-port run failed (%d):\n%s", code2, out2)
+	}
+	assertCachedCounts(t, out2, 1, 0)
+	assertCachedFileStatus(t, out2, "test_closed_unspec4.py", true)
+
+	// Listener up on 0.0.0.0:<port>: hit must be invalidated (not a stale hit),
+	// file reruns and fails the refusal assertion, explain names the port.
+	ln4 := listenTCP(t, "tcp4", "0.0.0.0:"+itoa(port4))
+	outOpen, codeOpen := runCmd(t, ptcBin, []string{"pytest", "tests/test_closed_unspec4.py"}, proj, env)
+	if codeOpen == 0 {
+		_ = ln4.Close()
+		t.Fatalf("open 0.0.0.0 port must fail the refused-connect assertion:\n%s", outOpen)
+	}
+	assertCachedCounts(t, outOpen, 0, 1)
+	assertCachedFileStatus(t, outOpen, "test_closed_unspec4.py", false)
+	explainOut, explainCode := runCmd(t, ptcBin, []string{"explain", "tests/test_closed_unspec4.py"}, proj, env)
+	if explainCode != 0 {
+		_ = ln4.Close()
+		t.Fatalf("explain failed (%d):\n%s", explainCode, explainOut)
+	}
+	wantPort := "local port 0.0.0.0:" + itoa(port4) + " is now open"
+	if !strings.Contains(explainOut, wantPort) {
+		_ = ln4.Close()
+		t.Fatalf("explain missing %q:\n%s", wantPort, explainOut)
+	}
+
+	// Connecting to an accepting listener on 0.0.0.0:<port> is never cached, and
+	// explain evidence reports loopback=false and local=true.
+	outListen, codeListen := runCmd(t, ptcBin, []string{"pytest", "tests/test_open_unspec4.py"}, proj, env)
+	if codeListen != 0 {
+		_ = ln4.Close()
+		t.Fatalf("listening 0.0.0.0 run failed (%d):\n%s", codeListen, outListen)
+	}
+	assertCachedCounts(t, outListen, 0, 1)
+	outListen2, codeListen2 := runCmd(t, ptcBin, []string{"pytest", "tests/test_open_unspec4.py"}, proj, env)
+	if codeListen2 != 0 {
+		_ = ln4.Close()
+		t.Fatalf("second listening 0.0.0.0 run failed (%d):\n%s", codeListen2, outListen2)
+	}
+	assertCachedCounts(t, outListen2, 0, 1)
+	assertCachedFileStatus(t, outListen2, "test_open_unspec4.py", false)
+
+	wantAddr4 := "0.0.0.0:" + itoa(port4)
+	explainOpen, explainOpenCode := runCmd(t, ptcBin, []string{"explain", "tests/test_open_unspec4.py"}, proj, env)
+	if explainOpenCode != 0 || !strings.Contains(explainOpen, wantAddr4) || !strings.Contains(explainOpen, "non-loopback") || !strings.Contains(explainOpen, "local") || !strings.Contains(explainOpen, "not self-bound") || !strings.Contains(explainOpen, "tests/test_open_unspec4.py::test_connects_to_listener_v4") {
+		_ = ln4.Close()
+		t.Fatalf("explain open 0.0.0.0 missing evidence (code=%d):\n%s", explainOpenCode, explainOpen)
+	}
+	explainOpenJSON, explainOpenJSONCode := runCmd(t, ptcBin, []string{"explain", "--json", "tests/test_open_unspec4.py"}, proj, env)
+	if explainOpenJSONCode != 0 || !strings.Contains(explainOpenJSON, `"address": "`+wantAddr4+`"`) || !strings.Contains(explainOpenJSON, `"loopback": false`) || !strings.Contains(explainOpenJSON, `"local": true`) || !strings.Contains(explainOpenJSON, `"self_bound": false`) {
+		_ = ln4.Close()
+		t.Fatalf("explain --json open 0.0.0.0 unexpected (code=%d):\n%s", explainOpenJSONCode, explainOpenJSON)
+	}
+	if n := countPassingMetas(t, cacheDir); n != 1 {
+		_ = ln4.Close()
+		t.Fatalf("open-port run stored %d passing metas, want the original 1", n)
+	}
+	_ = ln4.Close()
+
+	// Listener down: original closed-port entry is valid again and hits.
+	outHit, codeHit := runCmd(t, ptcBin, []string{"pytest", "tests/test_closed_unspec4.py"}, proj, env)
+	if codeHit != 0 {
+		t.Fatalf("post-close 0.0.0.0 hit failed (%d):\n%s", codeHit, outHit)
+	}
+	assertCachedCounts(t, outHit, 1, 0)
+	assertCachedFileStatus(t, outHit, "test_closed_unspec4.py", true)
+
+	// bind to 0.0.0.0 behaves as before (uncacheable).
+	outBind1, codeBind1 := runCmd(t, ptcBin, []string{"pytest", "tests/test_bind_unspec4.py"}, proj, env)
+	if codeBind1 != 0 {
+		t.Fatalf("bind 0.0.0.0 run 1 failed (%d):\n%s", codeBind1, outBind1)
+	}
+	assertCachedCounts(t, outBind1, 0, 1)
+	outBind2, codeBind2 := runCmd(t, ptcBin, []string{"pytest", "tests/test_bind_unspec4.py"}, proj, env)
+	if codeBind2 != 0 {
+		t.Fatalf("bind 0.0.0.0 run 2 failed (%d):\n%s", codeBind2, outBind2)
+	}
+	assertCachedCounts(t, outBind2, 0, 1)
+	assertCachedFileStatus(t, outBind2, "test_bind_unspec4.py", false)
+	explainBind, explainBindCode := runCmd(t, ptcBin, []string{"explain", "tests/test_bind_unspec4.py"}, proj, env)
+	if explainBindCode != 0 || !strings.Contains(explainBind, "socket.bind") || !strings.Contains(explainBind, "non-loopback") || !strings.Contains(explainBind, "self-bound") {
+		t.Fatalf("explain bind 0.0.0.0 unexpected (code=%d):\n%s", explainBindCode, explainBind)
+	}
+
+	// UDP (SOCK_DGRAM) connect to 0.0.0.0 stays uncacheable.
+	outUDP1, codeUDP1 := runCmd(t, ptcBin, []string{"pytest", "tests/test_udp_connect_unspec4.py"}, proj, env)
+	if codeUDP1 != 0 {
+		t.Fatalf("udp connect 0.0.0.0 run 1 failed (%d):\n%s", codeUDP1, outUDP1)
+	}
+	assertCachedCounts(t, outUDP1, 0, 1)
+	outUDP2, codeUDP2 := runCmd(t, ptcBin, []string{"pytest", "tests/test_udp_connect_unspec4.py"}, proj, env)
+	if codeUDP2 != 0 {
+		t.Fatalf("udp connect 0.0.0.0 run 2 failed (%d):\n%s", codeUDP2, outUDP2)
+	}
+	assertCachedCounts(t, outUDP2, 0, 1)
+	assertCachedFileStatus(t, outUDP2, "test_udp_connect_unspec4.py", false)
+
+	t.Run("ipv6", func(t *testing.T) {
+		lnProbe, err := net.Listen("tcp6", "[::]:0")
+		if err != nil {
+			t.Skipf("skipping IPv6 unspecified test: %v", err)
+		}
+		_, portStr, err := net.SplitHostPort(lnProbe.Addr().String())
+		_ = lnProbe.Close()
+		if err != nil {
+			t.Skipf("skipping IPv6 unspecified test: %v", err)
+		}
+		port6, err := strconv.Atoi(portStr)
+		if err != nil || port6 <= 0 {
+			t.Skipf("skipping IPv6 unspecified test: invalid port %q", portStr)
+		}
+		if err := exec.Command(venvPy, "-c", "import socket; s=socket.socket(socket.AF_INET6, socket.SOCK_STREAM); s.bind(('::', 0)); s.close()").Run(); err != nil {
+			t.Skipf("skipping IPv6 unspecified test (python AF_INET6 unavailable): %v", err)
+		}
+
+		writeAgedFile(t, filepath.Join(proj, "tests", "test_closed_unspec6.py"), `import os
+import socket
+
+def test_refused_unspecified_v6():
+    port = int(os.environ["CLOSED_UNSPEC6_PORT"])
+    sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    try:
+        sock.connect(("0:0:0:0:0:0:0:0", port))
+    except ConnectionRefusedError:
+        return
+    finally:
+        sock.close()
+    raise AssertionError("expected connection refused")
+`)
+		writeAgedFile(t, filepath.Join(proj, "tests", "test_open_unspec6.py"), `import os
+import socket
+
+def test_connects_to_listener_v6():
+    port = int(os.environ["CLOSED_UNSPEC6_PORT"])
+    sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    sock.settimeout(2.0)
+    try:
+        sock.connect(("::", port))
+    finally:
+        sock.close()
+`)
+		env6 := e2eEnv(venvDir, cacheDir, userCfg, map[string]string{
+			"CLOSED_UNSPEC4_PORT": itoa(port4),
+			"CLOSED_UNSPEC6_PORT": itoa(port6),
+		})
+
+		out6_1, code6_1 := runCmd(t, ptcBin, []string{"pytest", "tests/test_closed_unspec6.py"}, proj, env6)
+		if code6_1 != 0 {
+			t.Fatalf("cold [::] closed-port run failed (%d):\n%s", code6_1, out6_1)
+		}
+		assertCachedCounts(t, out6_1, 0, 1)
+
+		out6_2, code6_2 := runCmd(t, ptcBin, []string{"pytest", "tests/test_closed_unspec6.py"}, proj, env6)
+		if code6_2 != 0 {
+			t.Fatalf("warm [::] closed-port run failed (%d):\n%s", code6_2, out6_2)
+		}
+		assertCachedCounts(t, out6_2, 1, 0)
+		assertCachedFileStatus(t, out6_2, "test_closed_unspec6.py", true)
+
+		ln6 := listenTCP(t, "tcp6", "[::]:"+itoa(port6))
+		defer ln6.Close()
+
+		out6Open, code6Open := runCmd(t, ptcBin, []string{"pytest", "tests/test_closed_unspec6.py"}, proj, env6)
+		if code6Open == 0 {
+			t.Fatalf("open [::] port must fail the refused-connect assertion:\n%s", out6Open)
+		}
+		assertCachedCounts(t, out6Open, 0, 1)
+		assertCachedFileStatus(t, out6Open, "test_closed_unspec6.py", false)
+
+		out6Listen, code6Listen := runCmd(t, ptcBin, []string{"pytest", "tests/test_open_unspec6.py"}, proj, env6)
+		if code6Listen != 0 {
+			t.Fatalf("listening [::] run failed (%d):\n%s", code6Listen, out6Listen)
+		}
+		assertCachedCounts(t, out6Listen, 0, 1)
+		out6Listen2, code6Listen2 := runCmd(t, ptcBin, []string{"pytest", "tests/test_open_unspec6.py"}, proj, env6)
+		if code6Listen2 != 0 {
+			t.Fatalf("second listening [::] run failed (%d):\n%s", code6Listen2, out6Listen2)
+		}
+		assertCachedCounts(t, out6Listen2, 0, 1)
+		assertCachedFileStatus(t, out6Listen2, "test_open_unspec6.py", false)
+
+		wantAddr6 := "[::]:" + itoa(port6)
+		explain6, explain6Code := runCmd(t, ptcBin, []string{"explain", "tests/test_open_unspec6.py"}, proj, env6)
+		if explain6Code != 0 || !strings.Contains(explain6, wantAddr6) || !strings.Contains(explain6, "non-loopback") || !strings.Contains(explain6, "local") || !strings.Contains(explain6, "not self-bound") {
+			t.Fatalf("explain open [::] missing evidence (code=%d):\n%s", explain6Code, explain6)
+		}
+		explain6JSON, explain6JSONCode := runCmd(t, ptcBin, []string{"explain", "--json", "tests/test_open_unspec6.py"}, proj, env6)
+		if explain6JSONCode != 0 || !strings.Contains(explain6JSON, `"address": "`+wantAddr6+`"`) || !strings.Contains(explain6JSON, `"loopback": false`) || !strings.Contains(explain6JSON, `"local": true`) {
+			t.Fatalf("explain --json open [::] unexpected (code=%d):\n%s", explain6JSONCode, explain6JSON)
+		}
+	})
 }
 
 // runIncrementalDiscoveryE2E checks that editing a test file re-collects only
@@ -2464,7 +2730,12 @@ func countPassingMetas(t *testing.T, cacheDir string) int {
 
 func freeLoopbackPort(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	return freeTCPPort(t, "tcp", "127.0.0.1:0")
+}
+
+func freeTCPPort(t *testing.T, network, addr string) int {
+	t.Helper()
+	ln, err := net.Listen(network, addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2482,7 +2753,12 @@ func freeLoopbackPort(t *testing.T) int {
 
 func listenLoopback(t *testing.T, port int) net.Listener {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:"+itoa(port))
+	return listenTCP(t, "tcp", "127.0.0.1:"+itoa(port))
+}
+
+func listenTCP(t *testing.T, network, addr string) net.Listener {
+	t.Helper()
+	ln, err := net.Listen(network, addr)
 	if err != nil {
 		t.Fatal(err)
 	}

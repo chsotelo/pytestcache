@@ -136,6 +136,30 @@ func TestExplainFormatAndHelp(t *testing.T) {
 		t.Fatalf("unexpected socket line: %q", sockLine)
 	}
 
+	unspecLine := formatExplainEvidence(cache.UncacheableEvidence{
+		Reason:    "socket.connect",
+		NodeID:    "tests/test_x.py::test_u",
+		Address:   "0.0.0.0:8001",
+		Loopback:  boolPtr(false),
+		Local:     boolPtr(true),
+		SelfBound: boolPtr(false),
+	})
+	if unspecLine != "socket.connect 0.0.0.0:8001 (non-loopback, local, not self-bound) in tests/test_x.py::test_u" {
+		t.Fatalf("unexpected unspecified socket line: %q", unspecLine)
+	}
+
+	remoteLine := formatExplainEvidence(cache.UncacheableEvidence{
+		Reason:    "socket.connect",
+		NodeID:    "tests/test_x.py::test_r",
+		Address:   "192.0.2.1:9",
+		Loopback:  boolPtr(false),
+		Local:     boolPtr(false),
+		SelfBound: boolPtr(false),
+	})
+	if remoteLine != "socket.connect 192.0.2.1:9 (non-loopback, not self-bound) in tests/test_x.py::test_r" {
+		t.Fatalf("unexpected remote socket line: %q", remoteLine)
+	}
+
 	subLine := formatExplainEvidence(cache.UncacheableEvidence{
 		Reason:     "subprocess.Popen",
 		NodeID:     "tests/test_p.py::test_p",

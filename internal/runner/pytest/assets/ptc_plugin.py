@@ -491,19 +491,30 @@ _SOCKET_ADDR_EVENTS = frozenset({
 })
 
 
-def _is_loopback_host(host):
+_UNSPECIFIED_CONNECT_PLATFORM_OK = (sys.platform == "darwin" or sys.platform.startswith("linux"))
+_SOCK_TYPE_MASK = ~(getattr(socket, "SOCK_NONBLOCK", 0) | getattr(socket, "SOCK_CLOEXEC", 0))
+
+
+def _normalize_host_str(host):
     if isinstance(host, bytes):
         try:
             host = host.decode("ascii")
         except UnicodeDecodeError:
-            return False
+            return None
     if not isinstance(host, str):
-        return False
+        return None
     h = host.strip()
     if not h:
-        return False
+        return None
     if h.endswith("."):
         h = h[:-1]
+    return h or None
+
+
+def _is_loopback_host(host):
+    h = _normalize_host_str(host)
+    if not h:
+        return False
     if h.lower() == "localhost":
         return True
     try:
@@ -514,6 +525,30 @@ def _is_loopback_host(host):
         return True
     mapped = getattr(ip, "ipv4_mapped", None)
     return mapped is not None and mapped.is_loopback
+
+
+def _is_unspecified_host(host):
+    h = _normalize_host_str(host)
+    if not h or "%" in h:
+        return False
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    if ip.is_unspecified:
+        return True
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return mapped is not None and mapped.is_unspecified
+
+
+def _is_stream_socket(sock):
+    try:
+        stype = getattr(sock, "type", None)
+    except Exception:
+        return False
+    if isinstance(stype, bool) or not isinstance(stype, int):
+        return False
+    return (stype & _SOCK_TYPE_MASK) == socket.SOCK_STREAM
 
 
 def _is_unix_socket_event(args):
@@ -540,49 +575,54 @@ _EISCONN = getattr(errno, "EISCONN", 106)
 _PROBING = threading.local()
 
 
-def _canonical_loopback(host, family):
-    """Keep the exact loopback address the test connected to.
+def _canonical_connect_host(host, family, is_stream):
+    """Return (canonical_host, is_loopback) for a probeable local connect, else (None, False).
 
     127.0.0.2 is a different listener from 127.0.0.1, so 127.0.0.0/8 is stored
     as written. ::1 stays ::1. localhost and an IPv4-mapped loopback are already
-    resolved when the audit event fires. A zone id or a non-loopback name is
-    not a closed-port input.
+    resolved when the audit event fires. On Linux and macOS, stream connects to
+    the unspecified address (0.0.0.0, ::, or ::ffff:0.0.0.0) reach the local
+    machine and are probed the same way with is_loopback=False. A zone id, a
+    non-local name, or a non-stream/unsupported-platform unspecified connect stays
+    uncacheable.
     """
-    if isinstance(host, bytes):
-        try:
-            host = host.decode("ascii")
-        except UnicodeDecodeError:
-            return None
-    if not isinstance(host, str):
-        return None
-    h = host.strip()
+    h = _normalize_host_str(host)
     if not h or "%" in h:
-        return None
-    if h.endswith("."):
-        h = h[:-1]
+        return (None, False)
     if h.lower() == "localhost":
         if family == socket.AF_INET6:
-            return "::1"
-        return "127.0.0.1"
+            return ("::1", True)
+        return ("127.0.0.1", True)
     try:
         ip = ipaddress.ip_address(h)
     except ValueError:
-        return None
+        return (None, False)
     mapped = getattr(ip, "ipv4_mapped", None)
-    if mapped is not None and mapped.is_loopback:
-        return str(mapped)
-    if not ip.is_loopback:
-        return None
-    if isinstance(ip, ipaddress.IPv6Address):
-        return "::1"
-    return str(ip)
+    if mapped is not None:
+        if mapped.is_loopback:
+            return (str(mapped), True)
+        if mapped.is_unspecified:
+            if _UNSPECIFIED_CONNECT_PLATFORM_OK and is_stream:
+                return (str(mapped), False)
+            return (None, False)
+    if ip.is_loopback:
+        if isinstance(ip, ipaddress.IPv6Address):
+            return ("::1", True)
+        return (str(ip), True)
+    if ip.is_unspecified:
+        if _UNSPECIFIED_CONNECT_PLATFORM_OK and is_stream:
+            if isinstance(ip, ipaddress.IPv6Address):
+                return ("::", False)
+            return (str(ip), False)
+        return (None, False)
+    return (None, False)
 
 
 def _connect_target(args):
-    """Return (family, host, port) for an AF_INET/AF_INET6 loopback connect.
+    """Return (family, host, port, is_loopback) for a probeable local connect.
 
-    None means "not a loopback connect": the caller marks the file uncacheable.
-    AF_UNIX and a non-numeric port take that path.
+    None means "not a probeable local connect": the caller marks the file
+    uncacheable. AF_UNIX and a non-numeric port take that path.
     """
     if not args:
         return None
@@ -596,7 +636,7 @@ def _connect_target(args):
     addr = args[1] if len(args) > 1 else None
     if not isinstance(addr, tuple) or len(addr) < 2:
         return None
-    host = _canonical_loopback(addr[0], family)
+    host, is_loopback = _canonical_connect_host(addr[0], family, _is_stream_socket(sock))
     if host is None:
         return None
     port = addr[1]
@@ -604,7 +644,7 @@ def _connect_target(args):
         return None
     if ":" not in host:
         family = socket.AF_INET
-    return (family, host, port)
+    return (family, host, port, is_loopback)
 
 
 def _closed_token(host, port):
@@ -677,17 +717,18 @@ def _socket_event_info(args):
             u = "@" + addr[1:] if addr.startswith("\x00") else addr
         else:
             u = repr(addr) if addr is not None else ""
-        return (_trunc_str(u), False, None, u, "")
+        return (_trunc_str(u), False, None, None, u, "")
     if isinstance(addr, tuple) and len(addr) >= 2:
         raw_host = addr[0]
         host_str = _to_text_arg(raw_host).strip() if raw_host is not None else ""
         port_val = addr[1]
         port = port_val if (isinstance(port_val, int) and not isinstance(port_val, bool) and 0 <= port_val <= 65535) else None
         loopback = _is_loopback_host(host_str)
+        local = loopback or _is_unspecified_host(host_str)
         addr_str = _format_host_port(host_str, port_val) if port is not None else repr(addr)
-        return (_trunc_str(addr_str), loopback, port, None, host_str)
+        return (_trunc_str(addr_str), loopback, local, port, None, host_str)
     addr_str = _trunc_str(repr(addr)) if addr is not None else ""
-    return (addr_str, False, None, None, "")
+    return (addr_str, False, None, None, None, "")
 
 
 def _subproc_info(args):
@@ -710,6 +751,7 @@ def _evidence_dedup_key(ev):
         ev.get("nodeid", ""),
         ev.get("address", ""),
         ev.get("loopback"),
+        ev.get("local"),
         ev.get("executable", ""),
         tuple(ev.get("args") or ()),
         ev.get("detail", ""),
@@ -767,7 +809,7 @@ def _resolve_pending_binds(ctx):
 
 
 def _note_bind(ctx, args, nodeid):
-    addr_str, loopback, port, unix_path, host_str = _socket_event_info(args)
+    addr_str, loopback, local, port, unix_path, host_str = _socket_event_info(args)
     sock = args[0] if args else None
     with _CTX_LOCK:
         _resolve_pending_binds_locked(ctx)
@@ -776,13 +818,16 @@ def _note_bind(ctx, args, nodeid):
             return
         if port is not None and port > 0:
             ctx.setdefault("bound_ports", set()).add(port)
-        ev_dict = _add_evidence_locked(ctx, {
+        ev = {
             "reason": "socket.bind",
             "nodeid": nodeid,
             "address": addr_str,
             "loopback": loopback,
             "self_bound": True,
-        })
+        }
+        if local is not None:
+            ev["local"] = local
+        ev_dict = _add_evidence_locked(ctx, ev)
         if port == 0 and sock is not None:
             try:
                 ctx.setdefault("pending_binds", []).append((weakref.ref(sock), host_str, ev_dict))
@@ -827,6 +872,8 @@ def _clean_evidence_list(items):
             clean["address"] = str(ev["address"])
         if ev.get("loopback") is not None:
             clean["loopback"] = bool(ev["loopback"])
+        if ev.get("local") is not None:
+            clean["local"] = bool(ev["local"])
         if ev.get("self_bound") is not None:
             clean["self_bound"] = bool(ev["self_bound"])
         if ev.get("executable"):
@@ -844,8 +891,9 @@ def _clean_evidence_list(items):
 
 
 def _note_loopback_connect(ctx, target, nodeid):
-    """Remember a loopback address. The probe happens after the file's tests."""
+    """Remember a local address (loopback or unspecified). The probe happens after the file's tests."""
     key = _addr_key(target[0], target[1], target[2])
+    is_loopback = bool(target[3]) if len(target) > 3 else True
     with _CTX_LOCK:
         ctx.setdefault("loopback", set()).add(key)
         ev_list = ctx.setdefault("loopback_events", [])
@@ -853,7 +901,7 @@ def _note_loopback_connect(ctx, target, nodeid):
         dk = (key, nodeid)
         if len(ev_list) < _MAX_EVIDENCE and dk not in seen:
             seen.add(dk)
-            ev_list.append((key, nodeid, _format_host_port(target[1], target[2])))
+            ev_list.append((key, nodeid, _format_host_port(target[1], target[2]), is_loopback))
 
 
 def _probe_is_refused(family, host, port):
@@ -946,13 +994,14 @@ def _probe_recorded(ctx):
             unclosed.add(key)
     if unclosed:
         with _CTX_LOCK:
-            for ev_key, nodeid, addr_str in list(ctx.get("loopback_events", ())):
+            for ev_key, nodeid, addr_str, is_loopback in list(ctx.get("loopback_events", ())):
                 if ev_key in unclosed:
                     _add_evidence_locked(ctx, {
                         "reason": _CONNECT_REASON,
                         "nodeid": nodeid,
                         "address": addr_str,
-                        "loopback": True,
+                        "loopback": is_loopback,
+                        "local": True,
                         "self_bound": False,
                     })
 
@@ -1141,14 +1190,17 @@ def _audit_hook(event, args):
         if target is None:
             ctx = _get_ctx()
             ctx["uncacheable"].add(event)
-            addr_str, loopback, _, _, _ = _socket_event_info(args)
-            _add_evidence(ctx, {
+            addr_str, loopback, local, _, _, _ = _socket_event_info(args)
+            ev = {
                 "reason": event,
                 "nodeid": nid,
                 "address": addr_str,
                 "loopback": loopback,
                 "self_bound": False,
-            })
+            }
+            if local is not None:
+                ev["local"] = local
+            _add_evidence(ctx, ev)
             return
         # Record only. A connect from inside the hook would be visible to the
         # test (it can accept the probe instead of the test's own connection).
@@ -1260,14 +1312,17 @@ def _audit_hook(event, args):
         if not _is_unix_socket_event(args):
             ctx = _get_ctx()
             ctx["uncacheable"].add(event)
-            addr_str, loopback, _, _, _ = _socket_event_info(args)
-            _add_evidence(ctx, {
+            addr_str, loopback, local, _, _, _ = _socket_event_info(args)
+            ev = {
                 "reason": event,
                 "nodeid": nid,
                 "address": addr_str,
                 "loopback": loopback,
                 "self_bound": False,
-            })
+            }
+            if local is not None:
+                ev["local"] = local
+            _add_evidence(ctx, ev)
         return
     if event not in ("open", "os.listdir", "os.scandir"):
         return

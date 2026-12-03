@@ -1226,6 +1226,8 @@ type evidenceDedupKey struct {
 	address    string
 	hasLoop    bool
 	loopback   bool
+	hasLocal   bool
+	local      bool
 	hasSelf    bool
 	selfBound  bool
 	executable string
@@ -1255,6 +1257,10 @@ func dedupAndCapEvidence(items []cache.UncacheableEvidence, limit int) []cache.U
 			k.hasLoop = true
 			k.loopback = *it.Loopback
 		}
+		if it.Local != nil {
+			k.hasLocal = true
+			k.local = *it.Local
+		}
 		if it.SelfBound != nil {
 			k.hasSelf = true
 			k.selfBound = *it.SelfBound
@@ -1267,6 +1273,10 @@ func dedupAndCapEvidence(items []cache.UncacheableEvidence, limit int) []cache.U
 		if it.Loopback != nil {
 			v := *it.Loopback
 			cp.Loopback = &v
+		}
+		if it.Local != nil {
+			v := *it.Local
+			cp.Local = &v
 		}
 		if it.SelfBound != nil {
 			v := *it.SelfBound

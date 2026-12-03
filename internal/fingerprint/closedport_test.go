@@ -21,6 +21,12 @@ func TestParseClosedPort(t *testing.T) {
 		{"closed:127.1.2.3:1", "127.1.2.3", 1},
 		{"closed:127.0.0.1:0", "127.0.0.1", 0},
 		{"closed:127.0.0.1:65535", "127.0.0.1", 65535},
+		{"closed:0.0.0.0:8001", "0.0.0.0", 8001},
+		{"closed:[::]:8001", "::", 8001},
+		{"closed:[0:0:0:0:0:0:0:0]:8001", "::", 8001},
+		{"closed:[::ffff:0.0.0.0]:8001", "0.0.0.0", 8001},
+		{"closed:0.0.0.0:0", "0.0.0.0", 0},
+		{"closed:0.0.0.0:65535", "0.0.0.0", 65535},
 	}
 	for _, tc := range okCases {
 		got, ok := ParseClosedPort(tc.in)
@@ -35,10 +41,12 @@ func TestParseClosedPort(t *testing.T) {
 		"",
 		"closed:",
 		"closed:127.0.0.1",
+		"closed:0.0.0.0",
 		"closed:192.0.2.1:9",
 		"closed:localhost:6379",
 		"closed:127.0.0.1:99999",
 		"closed:127.0.0.1:-1",
+		"closed:0.0.0.0:-1",
 		"reads:closed:127.0.0.1:1",
 		"pkg/mod.py",
 	}
@@ -141,6 +149,37 @@ func TestProbeClosedPortsParallelAndConservative(t *testing.T) {
 	}
 	if err := slow.Probe(ClosedPort{Host: "127.0.0.1", Port: 9}); err == nil {
 		t.Fatal("a non-refused error must invalidate")
+	}
+}
+
+func TestClosedPortProberUnspecified(t *testing.T) {
+	// Unspecified addresses (0.0.0.0 and ::) dial with the matching network and
+	// follow the same refused=nil, open=ErrClosedPortOpen rule.
+	var dialed []string
+	var dialMu sync.Mutex
+	unspec := &ClosedPortProber{
+		timeout: time.Millisecond,
+		dial: func(network, address string, timeout time.Duration) (net.Conn, error) {
+			dialMu.Lock()
+			dialed = append(dialed, network+" "+address)
+			dialMu.Unlock()
+			if address == "0.0.0.0:8001" {
+				c1, c2 := net.Pipe()
+				_ = c2.Close()
+				return c1, nil
+			}
+			return nil, errors.New("connect: connection refused")
+		},
+		calls: make(map[string]*closedPortCall),
+	}
+	if err := unspec.Probe(ClosedPort{Host: "::", Port: 8006}); err != nil {
+		t.Fatalf("refused [::] probe: %v", err)
+	}
+	if err := unspec.Probe(ClosedPort{Host: "0.0.0.0", Port: 8001}); !errors.Is(err, ErrClosedPortOpen) {
+		t.Fatalf("open 0.0.0.0 probe = %v, want ErrClosedPortOpen", err)
+	}
+	if len(dialed) != 2 || dialed[0] != "tcp6 [::]:8006" || dialed[1] != "tcp 0.0.0.0:8001" {
+		t.Fatalf("unexpected unspecified dials: %v", dialed)
 	}
 }
 

@@ -112,7 +112,7 @@ func formatExplainEvidence(ev cache.UncacheableEvidence) string {
 	var b strings.Builder
 	b.WriteString(ev.Reason)
 	switch {
-	case ev.Address != "" || ev.Loopback != nil || ev.SelfBound != nil:
+	case ev.Address != "" || ev.Loopback != nil || ev.Local != nil || ev.SelfBound != nil:
 		if ev.Address != "" {
 			b.WriteByte(' ')
 			b.WriteString(ev.Address)
@@ -123,7 +123,12 @@ func formatExplainEvidence(ev cache.UncacheableEvidence) string {
 				flags = append(flags, "loopback")
 			} else {
 				flags = append(flags, "non-loopback")
+				if ev.Local != nil && *ev.Local {
+					flags = append(flags, "local")
+				}
 			}
+		} else if ev.Local != nil && *ev.Local {
+			flags = append(flags, "local")
 		}
 		if ev.SelfBound != nil {
 			if *ev.SelfBound {

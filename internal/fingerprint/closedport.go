@@ -2,7 +2,9 @@ package fingerprint
 
 import (
 	"errors"
+	"fmt"
 	"net"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,8 +41,9 @@ func ClosedPortPath(host string, port int) string {
 }
 
 // ParseClosedPort reports whether path is a closed:<host>:<port> input.
-// host is the exact loopback address the test connected to. 127.0.0.2 is not
-// 127.0.0.1. ::1 stays ::1. Anything else is not a port.
+// host is the exact loopback or unspecified local address the test connected to.
+// 127.0.0.2 is not 127.0.0.1. ::1 stays ::1. 0.0.0.0 and :: stay canonicalized.
+// Anything else is not a port.
 func ParseClosedPort(path string) (ClosedPort, bool) {
 	rest, ok := strings.CutPrefix(path, ClosedPortPrefix)
 	if !ok || rest == "" {
@@ -55,7 +58,7 @@ func ParseClosedPort(path string) (ClosedPort, bool) {
 		return ClosedPort{}, false
 	}
 	ip := net.ParseIP(host)
-	if ip == nil || !ip.IsLoopback() {
+	if ip == nil || (!ip.IsLoopback() && !ip.IsUnspecified()) {
 		return ClosedPort{}, false
 	}
 	if ip4 := ip.To4(); ip4 != nil {
@@ -102,6 +105,9 @@ func NewClosedPortProber() *ClosedPortProber {
 func (p *ClosedPortProber) Probe(addr ClosedPort) error {
 	if p == nil {
 		p = NewClosedPortProber()
+	}
+	if ip := net.ParseIP(addr.Host); ip != nil && ip.IsUnspecified() && runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		return fmt.Errorf("closed unspecified port %s unsupported on %s", addr.String(), runtime.GOOS)
 	}
 	key := addr.String()
 	network := "tcp"

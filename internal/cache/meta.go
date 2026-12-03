@@ -49,6 +49,7 @@ type UncacheableEvidence struct {
 	NodeID     string   `json:"nodeid,omitempty"`
 	Address    string   `json:"address,omitempty"`
 	Loopback   *bool    `json:"loopback,omitempty"`
+	Local      *bool    `json:"local,omitempty"`
 	SelfBound  *bool    `json:"self_bound,omitempty"`
 	Executable string   `json:"executable,omitempty"`
 	Args       []string `json:"args,omitempty"`

@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,15 +28,28 @@ func runPytest(args []string, workDir string, stdout, stderr io.Writer) int {
 }
 
 func runExplain(args []string, workDir string, stdout, stderr io.Writer) int {
+	jsonOut := false
+	passArgs := make([]string, 0, len(args))
+	afterDash := false
 	for _, a := range args {
-		if a == "--help" || a == "-h" {
-			fmt.Fprintln(stdout, "Usage: ptc explain [--changed <base>] [pytest args] [paths...]")
-			return 0
+		if !afterDash {
+			if a == "--help" || a == "-h" {
+				fmt.Fprintln(stdout, "Usage: ptc explain [--json] [--changed <base>] [pytest args] [paths...]")
+				return 0
+			}
+			if a == "--json" {
+				jsonOut = true
+				continue
+			}
+			if a == "--" {
+				afterDash = true
+			}
 		}
+		passArgs = append(passArgs, a)
 	}
 	report, err := pytest.New().ExplainDetailed(context.Background(), pytest.ExplainOptions{
 		WorkDir: workDir,
-		Args:    args,
+		Args:    passArgs,
 	})
 	if err != nil {
 		var changed pytest.ChangedError
@@ -44,6 +59,18 @@ func runExplain(args []string, workDir string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintf(stderr, "ptc explain: %v\n", err)
 		return exitCodeFailure
+	}
+	if jsonOut {
+		if report.Entries == nil {
+			report.Entries = []pytest.ExplainEntry{}
+		}
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(report); err != nil {
+			fmt.Fprintf(stderr, "ptc explain: encode json: %v\n", err)
+			return exitCodeFailure
+		}
+		return 0
 	}
 	entries := report.Entries
 	if len(entries) == 0 {
@@ -64,6 +91,11 @@ func runExplain(args []string, workDir string, stdout, stderr io.Writer) int {
 			default:
 				fmt.Fprintf(stdout, "%s: not cached (%s)\n", e.Path, e.Reason)
 			}
+			if !e.Cached && e.Reason != "not affected" {
+				for _, ev := range e.Evidence {
+					fmt.Fprintf(stdout, "  %s\n", formatExplainEvidence(ev))
+				}
+			}
 		}
 	}
 	if report.Invoker.Reason != "" {
@@ -74,6 +106,67 @@ func runExplain(args []string, workDir string, stdout, stderr io.Writer) int {
 		}
 	}
 	return 0
+}
+
+func formatExplainEvidence(ev cache.UncacheableEvidence) string {
+	var b strings.Builder
+	b.WriteString(ev.Reason)
+	switch {
+	case ev.Address != "" || ev.Loopback != nil || ev.SelfBound != nil:
+		if ev.Address != "" {
+			b.WriteByte(' ')
+			b.WriteString(ev.Address)
+		}
+		var flags []string
+		if ev.Loopback != nil {
+			if *ev.Loopback {
+				flags = append(flags, "loopback")
+			} else {
+				flags = append(flags, "non-loopback")
+			}
+		}
+		if ev.SelfBound != nil {
+			if *ev.SelfBound {
+				flags = append(flags, "self-bound")
+			} else {
+				flags = append(flags, "not self-bound")
+			}
+		}
+		if len(flags) > 0 {
+			b.WriteString(" (")
+			b.WriteString(strings.Join(flags, ", "))
+			b.WriteByte(')')
+		}
+	case ev.Executable != "" || len(ev.Args) > 0:
+		if ev.Executable != "" {
+			b.WriteByte(' ')
+			b.WriteString(quoteExplainArg(ev.Executable))
+		}
+		for _, a := range ev.Args {
+			b.WriteByte(' ')
+			b.WriteString(quoteExplainArg(a))
+		}
+		if ev.Detail != "" {
+			b.WriteString(" (")
+			b.WriteString(ev.Detail)
+			b.WriteByte(')')
+		}
+	case ev.Detail != "":
+		b.WriteByte(' ')
+		b.WriteString(ev.Detail)
+	}
+	if ev.NodeID != "" {
+		b.WriteString(" in ")
+		b.WriteString(ev.NodeID)
+	}
+	return b.String()
+}
+
+func quoteExplainArg(s string) string {
+	if s == "" || strings.ContainsAny(s, " \t\n\r\"'\\") {
+		return strconv.Quote(s)
+	}
+	return s
 }
 
 func runVerify(args []string, workDir string, stdout, stderr io.Writer) int {

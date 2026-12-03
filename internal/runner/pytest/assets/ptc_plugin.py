@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import types
+import weakref
 
 # Raw socket module. Probe sockets are created through it so a probe does not
 # re-enter the audit hook or the socket.connect wrapper installed below.
@@ -119,6 +120,7 @@ _CTX_LOCK = threading.Lock()
 # Process-wide. Audit events on executor threads, the event loop, and threads
 # the test starts must still be attributed to the file the main thread is running.
 _CURRENT_FILE = [None]
+_CURRENT_NODEID = [None]
 _COLLECT_STACK = []
 _LAST_RUN_FILE = [None]
 _FILE_TESTS = {}           # realpath -> {nodeid: outcome}
@@ -192,6 +194,15 @@ def _current_file():
     return _CURRENT_FILE[0]
 
 
+def _current_nodeid():
+    return _CURRENT_NODEID[0] or ""
+
+
+_MAX_EVIDENCE = 10
+_MAX_SUBPROC_ARGS = 5
+_MAX_STR_LEN = 200
+
+
 _SUBPROC_DIR = os.path.join(_RECORD_DIR, "subproc") if _RECORD_DIR else ""
 _SESSION_PY_REALPATHS = set()
 if sys.executable:
@@ -209,7 +220,7 @@ def _sync_subproc_ignored_prefixes():
         os.environ["PTC_SUBPROC_IGNORED_PREFIXES"] = os.pathsep.join(_IGNORED_PREFIXES)
 
 
-def _sync_subproc_file_env(path):
+def _sync_subproc_file_env(path, nodeid=None):
     if not _SUBPROC_DIR:
         return
     active = path or _CHILD_FILE[0]
@@ -217,10 +228,16 @@ def _sync_subproc_file_env(path):
         os.environ["PTC_SUBPROC_ACTIVE"] = "1"
         os.environ["PTC_SUBPROC_FILE"] = _rel_repo(active)
         os.environ["PTC_SUBPROC_SLUG"] = _slug(active)
+        nid = nodeid if nodeid is not None else _current_nodeid()
+        if nid:
+            os.environ["PTC_SUBPROC_NODEID"] = nid
+        else:
+            os.environ.pop("PTC_SUBPROC_NODEID", None)
     else:
         os.environ.pop("PTC_SUBPROC_ACTIVE", None)
         os.environ.pop("PTC_SUBPROC_FILE", None)
         os.environ.pop("PTC_SUBPROC_SLUG", None)
+        os.environ.pop("PTC_SUBPROC_NODEID", None)
 
 
 def _setup_subproc_env():
@@ -258,12 +275,13 @@ def _is_session_python(executable, env_arg=None):
     return resolved in _SESSION_PY_REALPATHS
 
 
-def _set_current_file(path):
+def _set_current_file(path, nodeid=None):
     prev = _CURRENT_FILE[0]
     if _PROBE_MODE and prev != path:
         _flush_probes(prev or _CHILD_FILE[0] or "<session>")
     _CURRENT_FILE[0] = path
-    _sync_subproc_file_env(path)
+    _CURRENT_NODEID[0] = nodeid if path else None
+    _sync_subproc_file_env(path, _CURRENT_NODEID[0])
     if path:
         _flush_pending_unresolved(path)
 
@@ -272,22 +290,36 @@ def _ctx_key():
     return _current_file() or _CHILD_FILE[0] or "<session>"
 
 
+def _new_ctx_entry():
+    return {
+        "reads": set(),
+        "outputs": set(),
+        "env_reads": set(),
+        "uncacheable": set(),
+        "collection_imports": set(),
+        "executed_funcs": set(),
+        "python_spawns": 0,
+        "subproc_imports": set(),
+        "evidence": [],
+        "evidence_seen": set(),
+        "loopback_events": [],
+        "loopback_ev_seen": set(),
+        "bound_ports": set(),
+        "bound_unix": set(),
+        "pending_binds": [],
+        "python_spawn_ev": [],
+        "reconciled": False,
+        "probed": False,
+    }
+
+
 def _get_ctx(key=None):
     if key is None:
         key = _ctx_key()
     with _CTX_LOCK:
         entry = _CTX.get(key)
         if entry is None:
-            entry = {
-                "reads": set(),
-                "outputs": set(),
-                "env_reads": set(),
-                "uncacheable": set(),
-                "collection_imports": set(),
-                "executed_funcs": set(),
-                "python_spawns": 0,
-                "subproc_imports": set(),
-            }
+            entry = _new_ctx_entry()
             _CTX[key] = entry
         return entry
 
@@ -297,7 +329,17 @@ def _snapshot_ctx(key):
         entry = _CTX.get(key)
         if not entry:
             return {}
-        return {k: (set(v) if isinstance(v, (set, list, tuple)) else v) for k, v in entry.items()}
+        out = {}
+        for k, v in entry.items():
+            if isinstance(v, set):
+                out[k] = set(v)
+            elif isinstance(v, list):
+                out[k] = [dict(x) if isinstance(x, dict) else x for x in v]
+            elif isinstance(v, tuple):
+                out[k] = tuple(v)
+            else:
+                out[k] = v
+        return out
 
 
 def _is_under(path, prefix):
@@ -576,9 +618,242 @@ def _addr_key(family, host, port):
     return (family, host, port)
 
 
-def _note_loopback_connect(ctx, target):
+def _to_text_arg(val):
+    if isinstance(val, bytes):
+        try:
+            return os.fsdecode(val)
+        except Exception:
+            return repr(val)
+    if isinstance(val, str):
+        return val
+    return str(val)
+
+
+def _trunc_str(val, limit=_MAX_STR_LEN):
+    if len(val) > limit:
+        return val[:limit - 3] + "..."
+    return val
+
+
+def _format_host_port(host_str, port):
+    if ":" in host_str:
+        return "[%s]:%s" % (host_str, port)
+    return "%s:%s" % (host_str, port)
+
+
+def _parse_port_or_unix(addr_str):
+    if not addr_str:
+        return (None, None)
+    if addr_str.startswith("["):
+        idx = addr_str.rfind("]:")
+        if idx > 0:
+            try:
+                return (int(addr_str[idx + 2:]), None)
+            except ValueError:
+                pass
+    host, sep, port_str = addr_str.rpartition(":")
+    if sep and ":" not in host:
+        try:
+            return (int(port_str), None)
+        except ValueError:
+            pass
+    return (None, addr_str)
+
+
+def _socket_event_info(args):
+    sock = args[0] if args else None
+    addr = args[1] if len(args) > 1 else None
+    try:
+        family = getattr(sock, "family", None)
+    except Exception:
+        family = None
+    if (_AF_UNIX is not None and family == _AF_UNIX) or (family is None and isinstance(addr, (str, bytes))):
+        if isinstance(addr, bytes):
+            try:
+                u = "@" + os.fsdecode(addr[1:]) if addr.startswith(b"\x00") else os.fsdecode(addr)
+            except Exception:
+                u = repr(addr)
+        elif isinstance(addr, str):
+            u = "@" + addr[1:] if addr.startswith("\x00") else addr
+        else:
+            u = repr(addr) if addr is not None else ""
+        return (_trunc_str(u), False, None, u, "")
+    if isinstance(addr, tuple) and len(addr) >= 2:
+        raw_host = addr[0]
+        host_str = _to_text_arg(raw_host).strip() if raw_host is not None else ""
+        port_val = addr[1]
+        port = port_val if (isinstance(port_val, int) and not isinstance(port_val, bool) and 0 <= port_val <= 65535) else None
+        loopback = _is_loopback_host(host_str)
+        addr_str = _format_host_port(host_str, port_val) if port is not None else repr(addr)
+        return (_trunc_str(addr_str), loopback, port, None, host_str)
+    addr_str = _trunc_str(repr(addr)) if addr is not None else ""
+    return (addr_str, False, None, None, "")
+
+
+def _subproc_info(args):
+    exe = _to_path_str(args[0]) if args else None
+    argv = args[1] if len(args) > 1 else None
+    arg_list = []
+    if isinstance(argv, (list, tuple)):
+        if not exe and len(argv) > 0:
+            exe = _to_path_str(argv[0])
+        for a in argv[1:1 + _MAX_SUBPROC_ARGS]:
+            arg_list.append(_trunc_str(_to_text_arg(a)))
+    elif isinstance(argv, (str, bytes)):
+        arg_list.append(_trunc_str(_to_text_arg(argv)))
+    return (_trunc_str(exe or "", 300), arg_list)
+
+
+def _evidence_dedup_key(ev):
+    return (
+        ev.get("reason", ""),
+        ev.get("nodeid", ""),
+        ev.get("address", ""),
+        ev.get("loopback"),
+        ev.get("executable", ""),
+        tuple(ev.get("args") or ()),
+        ev.get("detail", ""),
+    )
+
+
+def _add_evidence_locked(ctx, ev):
+    ev_list = ctx.setdefault("evidence", [])
+    if len(ev_list) >= _MAX_EVIDENCE:
+        return None
+    seen = ctx.setdefault("evidence_seen", set())
+    dk = _evidence_dedup_key(ev)
+    if dk in seen:
+        return None
+    seen.add(dk)
+    ev_list.append(ev)
+    return ev
+
+
+def _add_evidence(ctx, ev):
+    with _CTX_LOCK:
+        return _add_evidence_locked(ctx, ev)
+
+
+def _resolve_pending_binds_locked(ctx):
+    pending = ctx.get("pending_binds")
+    if not pending:
+        return
+    remaining = []
+    for item in pending:
+        sock_ref, host_str, ev_dict = item
+        sock = sock_ref()
+        if sock is None:
+            continue
+        try:
+            gsn = sock.getsockname()
+        except OSError:
+            continue
+        if isinstance(gsn, tuple) and len(gsn) >= 2 and isinstance(gsn[1], int) and gsn[1] > 0:
+            actual_port = gsn[1]
+            ctx.setdefault("bound_ports", set()).add(actual_port)
+            if ev_dict is not None:
+                ev_dict["address"] = _trunc_str(_format_host_port(host_str, actual_port))
+                ctx["evidence_seen"] = {_evidence_dedup_key(e) for e in ctx.get("evidence", ())}
+        else:
+            remaining.append(item)
+    ctx["pending_binds"] = remaining
+
+
+def _resolve_pending_binds(ctx):
+    if not ctx or not ctx.get("pending_binds"):
+        return
+    with _CTX_LOCK:
+        _resolve_pending_binds_locked(ctx)
+
+
+def _note_bind(ctx, args, nodeid):
+    addr_str, loopback, port, unix_path, host_str = _socket_event_info(args)
+    sock = args[0] if args else None
+    with _CTX_LOCK:
+        _resolve_pending_binds_locked(ctx)
+        if unix_path is not None:
+            ctx.setdefault("bound_unix", set()).add(unix_path)
+            return
+        if port is not None and port > 0:
+            ctx.setdefault("bound_ports", set()).add(port)
+        ev_dict = _add_evidence_locked(ctx, {
+            "reason": "socket.bind",
+            "nodeid": nodeid,
+            "address": addr_str,
+            "loopback": loopback,
+            "self_bound": True,
+        })
+        if port == 0 and sock is not None:
+            try:
+                ctx.setdefault("pending_binds", []).append((weakref.ref(sock), host_str, ev_dict))
+            except TypeError:
+                pass
+
+
+def _finalize_socket_evidence(ctx):
+    with _CTX_LOCK:
+        _resolve_pending_binds_locked(ctx)
+        bound_ports = ctx.get("bound_ports") or set()
+        bound_unix = ctx.get("bound_unix") or set()
+        for ev in ctx.get("evidence") or ():
+            reason = ev.get("reason")
+            if reason not in ("socket.connect", "socket.bind", "socket.sendto", "socket.sendmsg"):
+                continue
+            if reason == "socket.bind":
+                ev["self_bound"] = True
+                continue
+            addr_str = ev.get("address") or ""
+            port, unix_path = _parse_port_or_unix(addr_str)
+            if port is not None and port in bound_ports:
+                ev["self_bound"] = True
+            elif unix_path is not None and unix_path in bound_unix:
+                ev["self_bound"] = True
+            else:
+                ev["self_bound"] = bool(ev.get("self_bound", False))
+
+
+def _clean_evidence_list(items):
+    out = []
+    seen = set()
+    for ev in items:
+        if len(out) >= _MAX_EVIDENCE:
+            break
+        if not isinstance(ev, dict) or not ev.get("reason"):
+            continue
+        clean = {"reason": str(ev["reason"])}
+        if ev.get("nodeid"):
+            clean["nodeid"] = str(ev["nodeid"])
+        if ev.get("address"):
+            clean["address"] = str(ev["address"])
+        if ev.get("loopback") is not None:
+            clean["loopback"] = bool(ev["loopback"])
+        if ev.get("self_bound") is not None:
+            clean["self_bound"] = bool(ev["self_bound"])
+        if ev.get("executable"):
+            clean["executable"] = str(ev["executable"])
+        if ev.get("args"):
+            clean["args"] = [str(a) for a in ev["args"][:_MAX_SUBPROC_ARGS]]
+        if ev.get("detail"):
+            clean["detail"] = str(ev["detail"])
+        dk = _evidence_dedup_key(clean)
+        if dk in seen:
+            continue
+        seen.add(dk)
+        out.append(clean)
+    return out
+
+
+def _note_loopback_connect(ctx, target, nodeid):
     """Remember a loopback address. The probe happens after the file's tests."""
-    ctx.setdefault("loopback", set()).add(_addr_key(target[0], target[1], target[2]))
+    key = _addr_key(target[0], target[1], target[2])
+    with _CTX_LOCK:
+        ctx.setdefault("loopback", set()).add(key)
+        ev_list = ctx.setdefault("loopback_events", [])
+        seen = ctx.setdefault("loopback_ev_seen", set())
+        dk = (key, nodeid)
+        if len(ev_list) < _MAX_EVIDENCE and dk not in seen:
+            seen.add(dk)
+            ev_list.append((key, nodeid, _format_host_port(target[1], target[2])))
 
 
 def _probe_is_refused(family, host, port):
@@ -654,16 +929,32 @@ def _probe_recorded(ctx):
     Refused becomes closed:<host>:<port>. Anything else is uncacheable with
     the same reason a connect has always produced.
     """
+    if ctx.get("probed"):
+        return
+    ctx["probed"] = True
     seen = ctx.get("loopback")
     if not seen:
         return
     closed = ctx.setdefault("closed_ports", set())
+    unclosed = set()
     for key in list(seen):
         family, host, port = key
         if _probe_is_refused(family, host, port):
             closed.add(_closed_token(host, port))
         else:
             ctx["uncacheable"].add(_CONNECT_REASON)
+            unclosed.add(key)
+    if unclosed:
+        with _CTX_LOCK:
+            for ev_key, nodeid, addr_str in list(ctx.get("loopback_events", ())):
+                if ev_key in unclosed:
+                    _add_evidence_locked(ctx, {
+                        "reason": _CONNECT_REASON,
+                        "nodeid": nodeid,
+                        "address": addr_str,
+                        "loopback": True,
+                        "self_bound": False,
+                    })
 
 
 _ORIG_GETADDRINFO = socket.getaddrinfo
@@ -765,13 +1056,29 @@ def _wrapped_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
                 if noname:
                     _note_unresolved(name)
                 else:
-                    _get_ctx()["uncacheable"].add(_GETADDRINFO_REASON)
+                    ctx = _get_ctx()
+                    ctx["uncacheable"].add(_GETADDRINFO_REASON)
+                    port_str = _to_text_arg(port) if port not in (None, 0, "") else ""
+                    cause = "%s:%s" % (name, port_str) if port_str else name
+                    _add_evidence(ctx, {
+                        "reason": _GETADDRINFO_REASON,
+                        "nodeid": _current_nodeid(),
+                        "detail": _trunc_str("%s (%s)" % (cause, type(exc).__name__)),
+                    })
             raise
         name = _host_of_getaddrinfo((host,))
         if name and not _is_loopback_host(name):
             with _RESOLVE_LOCK:
                 _RESOLVE_OBSERVED[name] = False
-            _get_ctx()["uncacheable"].add(_GETADDRINFO_REASON)
+            ctx = _get_ctx()
+            ctx["uncacheable"].add(_GETADDRINFO_REASON)
+            port_str = _to_text_arg(port) if port not in (None, 0, "") else ""
+            cause = "%s:%s" % (name, port_str) if port_str else name
+            _add_evidence(ctx, {
+                "reason": _GETADDRINFO_REASON,
+                "nodeid": _current_nodeid(),
+                "detail": _trunc_str(cause),
+            })
         return result
     finally:
         _RESOLVE_IN_WRAPPER.depth = depth
@@ -826,17 +1133,29 @@ def _audit_hook(event, args):
         return
     if event == "os.fork" and _INTERNAL_FORK[0]:
         return
+    if event.startswith(("socket.", "subprocess.", "os.")):
+        _resolve_pending_binds(_CTX.get(_ctx_key()))
     if event == "socket.connect":
+        nid = _current_nodeid()
         target = _connect_target(args)
         if target is None:
-            _get_ctx()["uncacheable"].add(event)
+            ctx = _get_ctx()
+            ctx["uncacheable"].add(event)
+            addr_str, loopback, _, _, _ = _socket_event_info(args)
+            _add_evidence(ctx, {
+                "reason": event,
+                "nodeid": nid,
+                "address": addr_str,
+                "loopback": loopback,
+                "self_bound": False,
+            })
             return
         # Record only. A connect from inside the hook would be visible to the
         # test (it can accept the probe instead of the test's own connection).
         # The audit event still carries the address for blocking, non-blocking
         # and asyncio connects. _CURRENT_FILE is process-wide, so a connect on
         # another thread is attributed to the file the main thread is running.
-        _note_loopback_connect(_get_ctx(), target)
+        _note_loopback_connect(_get_ctx(), target, nid)
         return
     if event in ("subprocess.Popen", "os.posix_spawn"):
         # Popen raises subprocess.Popen and, on the posix_spawn path, also
@@ -850,16 +1169,54 @@ def _audit_hook(event, args):
             env_arg = args[3]
         elif event == "os.posix_spawn" and len(args) > 2:
             env_arg = args[2]
+        nid = _current_nodeid()
+        exe_str, arg_list = _subproc_info(args)
         cur = _current_file() or _CHILD_FILE[0]
         if cur and _SUBPROC_DIR and _is_session_python(exe, env_arg):
             ctx = _get_ctx(cur)
             with _CTX_LOCK:
                 ctx["python_spawns"] = ctx.get("python_spawns", 0) + 1
+                ev_list = ctx.setdefault("python_spawn_ev", [])
+                if len(ev_list) < _MAX_EVIDENCE:
+                    ev_list.append({
+                        "executable": exe_str,
+                        "args": arg_list,
+                        "nodeid": nid,
+                    })
         else:
-            _get_ctx()["uncacheable"].add(event)
+            ctx = _get_ctx()
+            ctx["uncacheable"].add(event)
+            _add_evidence(ctx, {
+                "reason": event,
+                "nodeid": nid,
+                "executable": exe_str,
+                "args": arg_list,
+            })
         return
     if event in ("os.system", "os.fork") or event.startswith("os.exec"):
-        _get_ctx()["uncacheable"].add(event)
+        nid = _current_nodeid()
+        ctx = _get_ctx()
+        ctx["uncacheable"].add(event)
+        if event.startswith("os.exec"):
+            exe_str, arg_list = _subproc_info(args)
+            _add_evidence(ctx, {
+                "reason": event,
+                "nodeid": nid,
+                "executable": exe_str,
+                "args": arg_list,
+            })
+        elif event == "os.system":
+            cmd_str = _to_text_arg(args[0]) if args else ""
+            _add_evidence(ctx, {
+                "reason": event,
+                "nodeid": nid,
+                "detail": _trunc_str(cmd_str),
+            })
+        else:
+            _add_evidence(ctx, {
+                "reason": event,
+                "nodeid": nid,
+            })
         return
     if event in _NAME_RESOLUTION_EVENTS:
         host = args[0] if args else None
@@ -881,11 +1238,36 @@ def _audit_hook(event, args):
                 return
             if event == "socket.getaddrinfo" and _resolve_was_observed(host):
                 return
-            _get_ctx()["uncacheable"].add(event)
+            ctx = _get_ctx()
+            ctx["uncacheable"].add(event)
+            detail = _to_text_arg(host) if host is not None else ""
+            if event == "socket.getaddrinfo" and len(args) > 1 and args[1] not in (None, 0, ""):
+                detail = "%s:%s" % (detail, _to_text_arg(args[1])) if detail else _to_text_arg(args[1])
+            _add_evidence(ctx, {
+                "reason": event,
+                "nodeid": _current_nodeid(),
+                "detail": _trunc_str(detail),
+            })
         return
     if event in _SOCKET_ADDR_EVENTS:
+        nid = _current_nodeid()
+        if event == "socket.bind":
+            ctx = _get_ctx()
+            if not _is_unix_socket_event(args):
+                ctx["uncacheable"].add(event)
+            _note_bind(ctx, args, nid)
+            return
         if not _is_unix_socket_event(args):
-            _get_ctx()["uncacheable"].add(event)
+            ctx = _get_ctx()
+            ctx["uncacheable"].add(event)
+            addr_str, loopback, _, _, _ = _socket_event_info(args)
+            _add_evidence(ctx, {
+                "reason": event,
+                "nodeid": nid,
+                "address": addr_str,
+                "loopback": loopback,
+                "self_bound": False,
+            })
         return
     if event not in ("open", "os.listdir", "os.scandir"):
         return
@@ -1140,14 +1522,7 @@ def _note_executed_main(info):
         with _CTX_LOCK:
             entry = _CTX.get(key)
             if entry is None:
-                entry = {
-                    "reads": set(),
-                    "outputs": set(),
-                    "env_reads": set(),
-                    "uncacheable": set(),
-                    "collection_imports": set(),
-                    "executed_funcs": set(),
-                }
+                entry = _new_ctx_entry()
                 _CTX[key] = entry
     entry["executed_funcs"].add(info)
 
@@ -1437,6 +1812,7 @@ def _after_fork_child():
     _COLLECT_STACK.clear()
     _CHILD_REPORTS.clear()
     _LAST_RUN_FILE[0] = None
+    _CURRENT_NODEID[0] = None
     _IN_HOOK.iter_stack = None
     _IN_HOOK.pending_listing = None
     if _PROBE_MODE:
@@ -1772,8 +2148,8 @@ def pytest_collectstart(collector):
         f = os.path.realpath(str(collector.path))
         if _PROBE_MODE:
             _KNOWN_TEST_FILES.add(f)
-        _COLLECT_STACK.append((collector.nodeid, _current_file(), set(sys.modules.keys())))
-        _set_current_file(f)
+        _COLLECT_STACK.append((collector.nodeid, _current_file(), _CURRENT_NODEID[0], set(sys.modules.keys())))
+        _set_current_file(f, getattr(collector, "nodeid", None) or None)
         _FILE_T0.setdefault(f, time.perf_counter())
         # A zygote child runs exactly one file and already restarted after
         # the fork. Restarting again here and in pytest_runtest_protocol
@@ -1803,7 +2179,7 @@ def pytest_collectreport(report):
             _COLLECT_SKIPPED.add(f)
             _record_test_outcome(f, report)
     if _COLLECT_STACK and _COLLECT_STACK[-1][0] == report.nodeid:
-        _, prev_file, prev_mods = _COLLECT_STACK.pop()
+        _, prev_file, prev_nodeid, prev_mods = _COLLECT_STACK.pop()
         cur_file = _current_file()
         if cur_file:
             ctx = _get_ctx(cur_file)
@@ -1814,14 +2190,15 @@ def pytest_collectreport(report):
                     abs_fn = os.path.realpath(fn)
                     if _is_repo_path(abs_fn):
                         ctx["collection_imports"].add(abs_fn)
-        _set_current_file(prev_file)
+        _set_current_file(prev_file, prev_nodeid)
 
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_protocol(item, nextitem):
     f = os.path.realpath(str(item.path))
     prev = _current_file()
-    _set_current_file(f)
+    prev_nid = _CURRENT_NODEID[0]
+    _set_current_file(f, getattr(item, "nodeid", None) or None)
     _FILE_T0.setdefault(f, time.perf_counter())
     if _LAST_RUN_FILE[0] != f:
         _LAST_RUN_FILE[0] = f
@@ -1830,7 +2207,7 @@ def pytest_runtest_protocol(item, nextitem):
     try:
         yield
     finally:
-        _set_current_file(prev)
+        _set_current_file(prev, prev_nid)
 
 
 def _normalize_skip_path(raw_path):
@@ -1962,10 +2339,31 @@ def _format_file_output(rel_file, tests, expected_nodeids, raw_stdout):
     return line
 
 
+def _record_untraced_evidence(ctx, detail):
+    spawns = list(ctx.get("python_spawn_ev") or ())
+    if spawns:
+        for sp in spawns:
+            _add_evidence(ctx, {
+                "reason": "subprocess.untraced",
+                "nodeid": sp.get("nodeid") or "",
+                "executable": sp.get("executable") or "",
+                "args": list(sp.get("args") or ()),
+                "detail": detail,
+            })
+    else:
+        _add_evidence(ctx, {
+            "reason": "subprocess.untraced",
+            "detail": detail,
+        })
+
+
 def _reconcile_subprocs(file_path):
     """Verify every Python subprocess spawn wrote both a start marker and done record,
     and merge its traced inputs (or fail closed to uncacheable)."""
     ctx = _get_ctx(file_path)
+    if ctx.get("reconciled"):
+        return
+    ctx["reconciled"] = True
     parent_spawns = ctx.get("python_spawns", 0)
     slug_prefix = _slug(file_path) + "."
     starts = set()
@@ -2002,26 +2400,49 @@ def _reconcile_subprocs(file_path):
     if parent_spawns == 0 and not starts and not dones:
         return
 
+    rel_expected = _rel_repo(file_path)
+    for rec in dones.values():
+        if not isinstance(rec, dict) or rec.get("file") != rel_expected:
+            continue
+        with _CTX_LOCK:
+            for bp in rec.get("boundPorts") or ():
+                if isinstance(bp, int) and not isinstance(bp, bool) and bp > 0:
+                    ctx.setdefault("bound_ports", set()).add(bp)
+            for bu in rec.get("boundUnix") or ():
+                if isinstance(bu, str) and bu:
+                    ctx.setdefault("bound_unix", set()).add(bu)
+            sp_list = ctx.setdefault("python_spawn_ev", [])
+            for sp in rec.get("pythonSpawnDetails") or ():
+                if len(sp_list) >= _MAX_EVIDENCE:
+                    break
+                if isinstance(sp, dict):
+                    sp_list.append(sp)
+
     if len(starts) != len(dones) or starts != set(dones.keys()):
         ctx["uncacheable"].add("subprocess.untraced")
+        _record_untraced_evidence(ctx, "%d python subprocess(es) started, %d finished" % (len(starts), len(dones)))
         return
 
-    rel_expected = _rel_repo(file_path)
     total_expected = parent_spawns
     for rec in dones.values():
         if not isinstance(rec, dict) or rec.get("file") != rel_expected:
             ctx["uncacheable"].add("subprocess.untraced")
+            _record_untraced_evidence(ctx, "invalid or mismatched subprocess trace record")
             return
         total_expected += int(rec.get("pythonSpawns", 0))
 
     if len(dones) != total_expected:
         ctx["uncacheable"].add("subprocess.untraced")
+        _record_untraced_evidence(ctx, "expected %d traced python subprocess(es), got %d" % (total_expected, len(dones)))
         return
 
     for rec in dones.values():
         reasons = rec.get("uncacheableReasons") or []
         if reasons:
             ctx["uncacheable"].update(str(r) for r in reasons if r)
+        for ev in rec.get("uncacheableEvidence") or ():
+            if isinstance(ev, dict) and ev.get("reason"):
+                _add_evidence(ctx, ev)
         for rel_out in rec.get("outputs") or []:
             if isinstance(rel_out, str) and rel_out:
                 ctx["outputs"].add(os.path.realpath(os.path.join(_REPO_ROOT, rel_out)))
@@ -2048,8 +2469,10 @@ def _finish_file_inputs(file_path):
     """Probe every loopback address this file tried and reconcile Python subprocesses."""
     if not file_path:
         return
+    ctx = _get_ctx(file_path)
     _reconcile_subprocs(file_path)
-    _probe_recorded(_get_ctx(file_path))
+    _probe_recorded(ctx)
+    _finalize_socket_evidence(ctx)
 
 
 def _build_file_record(file_path, raw_stdout="", shared=False):
@@ -2090,6 +2513,7 @@ def _build_file_record(file_path, raw_stdout="", shared=False):
         "unresolvedHosts": sorted(ctx.get("unresolved", set())),
         "envReads": sorted(ctx.get("env_reads", set())),
         "uncacheableReasons": sorted(ctx.get("uncacheable", set())),
+        "uncacheableEvidence": _clean_evidence_list(ctx.get("evidence", ())),
         "staticOnly": _STATIC_ONLY,
         "sharedProcess": shared,
         "collectedCount": len(expected),
@@ -3235,6 +3659,7 @@ def pytest_collection(session):
                     "unresolvedHosts": [],
                     "envReads": [],
                     "uncacheableReasons": ["child exited without reports (%s)" % reason],
+                    "uncacheableEvidence": [{"reason": "child exited without reports (%s)" % reason, "detail": reason}],
                     "staticOnly": _STATIC_ONLY,
                     "sharedProcess": False,
                 })

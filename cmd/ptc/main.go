@@ -173,7 +173,7 @@ func printUsage(w io.Writer) {
 		"",
 		"Usage:",
 		"  ptc pytest [--no-revalidate] [--changed <base>] [pytest args] [paths...]",
-		"  ptc explain [--changed <base>] [pytest args] [paths...]",
+		"  ptc explain [--json] [--changed <base>] [pytest args] [paths...]",
 		"  ptc verify [pytest args] [paths...]",
 		"  ptc quarantine [--clear <file>] [--clear --all]",
 		"  ptc log [-n <runs>] [--anomalies] [--repo <path>] [--json]",

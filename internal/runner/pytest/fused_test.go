@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -322,7 +323,7 @@ func TestFusedColdRunExcludesUnselectedCandidatesFromCountsLogExplainAndCache(t 
 		t.Fatalf("explain count mismatch: fused=%+v twoStep=%+v", fusedExplain, twoStepExplain)
 	}
 	for i := range fusedExplain {
-		if fusedExplain[i] != twoStepExplain[i] {
+		if !reflect.DeepEqual(fusedExplain[i], twoStepExplain[i]) {
 			t.Fatalf("explain[%d] mismatch: fused=%+v twoStep=%+v", i, fusedExplain[i], twoStepExplain[i])
 		}
 	}

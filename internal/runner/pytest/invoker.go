@@ -16,8 +16,8 @@ import (
 // InvokerEquivalence describes whether console-script `pytest` and `python -m pytest`
 // see an equivalent import path for a project and can safely share cache entries.
 type InvokerEquivalence struct {
-	Equivalent bool
-	Reason     string
+	Equivalent bool   `json:"equivalent"`
+	Reason     string `json:"reason"`
 }
 
 // AssessInvokerEquivalence checks whether console-script `pytest` (which omits cwd

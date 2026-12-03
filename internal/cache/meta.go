@@ -43,19 +43,32 @@ type EnvSnapshot struct {
 	Set   bool   `json:"set"`
 }
 
+// UncacheableEvidence records one concrete cause that made a passing test file uncacheable.
+type UncacheableEvidence struct {
+	Reason     string   `json:"reason"`
+	NodeID     string   `json:"nodeid,omitempty"`
+	Address    string   `json:"address,omitempty"`
+	Loopback   *bool    `json:"loopback,omitempty"`
+	SelfBound  *bool    `json:"self_bound,omitempty"`
+	Executable string   `json:"executable,omitempty"`
+	Args       []string `json:"args,omitempty"`
+	Detail     string   `json:"detail,omitempty"`
+}
+
 // TestFileMeta stores the last run's metadata and duration for slowest-first ordering.
 type TestFileMeta struct {
-	FormatVersion     string        `json:"formatVersion"`
-	TestFile          string        `json:"testFile"`
-	BaseKey           string        `json:"baseKey"`
-	FullKey           string        `json:"fullKey,omitempty"`
-	Passed            bool          `json:"passed"`
-	LastDurationMs    int64         `json:"lastDurationMs,omitempty"`
-	UncacheableReason string        `json:"uncacheableReason,omitempty"`
-	UpdatedAt         time.Time     `json:"updatedAt"`
-	LastPassFullKey   string        `json:"lastPassFullKey,omitempty"`
-	LastPassDeps      []DepHash     `json:"lastPassDeps,omitempty"`
-	LastPassEnv       []EnvSnapshot `json:"lastPassEnv,omitempty"`
+	FormatVersion       string                `json:"formatVersion"`
+	TestFile            string                `json:"testFile"`
+	BaseKey             string                `json:"baseKey"`
+	FullKey             string                `json:"fullKey,omitempty"`
+	Passed              bool                  `json:"passed"`
+	LastDurationMs      int64                 `json:"lastDurationMs,omitempty"`
+	UncacheableReason   string                `json:"uncacheableReason,omitempty"`
+	UncacheableEvidence []UncacheableEvidence `json:"uncacheableEvidence,omitempty"`
+	UpdatedAt           time.Time             `json:"updatedAt"`
+	LastPassFullKey     string                `json:"lastPassFullKey,omitempty"`
+	LastPassDeps        []DepHash             `json:"lastPassDeps,omitempty"`
+	LastPassEnv         []EnvSnapshot         `json:"lastPassEnv,omitempty"`
 }
 
 // LoadDiscovery loads a cached test file discovery list by key, returning nil if missing or corrupt.

@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import uuid
+import weakref
 
 
 def _ptc_chain_sitecustomize():
@@ -44,6 +45,7 @@ def _ptc_install_subproc_tracer():
     subproc_dir = os.environ.get("PTC_SUBPROC_DIR", "")
     subproc_file = os.environ.get("PTC_SUBPROC_FILE", "")
     subproc_slug = os.environ.get("PTC_SUBPROC_SLUG", "")
+    subproc_nodeid = os.environ.get("PTC_SUBPROC_NODEID", "")
     if not subproc_dir or not subproc_file or not subproc_slug:
         return
 
@@ -90,15 +92,26 @@ def _ptc_install_subproc_tracer():
     in_hook = threading.local()
     probing = threading.local()
     done_flag = [False]
+    max_evidence = 10
+    max_subproc_args = 5
+    max_str_len = 200
     state = {
         "reads": set(),
         "outputs": set(),
         "env_reads": set(),
         "uncacheable": set(),
         "loopback": set(),
+        "loopback_events": [],
+        "loopback_ev_seen": set(),
         "closed_ports": set(),
         "unresolved": set(),
         "python_spawns": 0,
+        "python_spawn_ev": [],
+        "bound_ports": set(),
+        "bound_unix": set(),
+        "pending_binds": [],
+        "evidence": [],
+        "evidence_seen": set(),
     }
 
     orig_getitem = os._Environ.__getitem__
@@ -335,6 +348,132 @@ def _ptc_install_subproc_tracer():
             return None
         return h.strip()
 
+    def to_text_arg(val):
+        if isinstance(val, bytes):
+            try:
+                return os.fsdecode(val)
+            except Exception:
+                return repr(val)
+        if isinstance(val, str):
+            return val
+        return str(val)
+
+    def trunc_str(val, limit=max_str_len):
+        if len(val) > limit:
+            return val[:limit - 3] + "..."
+        return val
+
+    def format_host_port(host_str, port):
+        if ":" in host_str:
+            return "[%s]:%s" % (host_str, port)
+        return "%s:%s" % (host_str, port)
+
+    def parse_port_or_unix(addr_str):
+        if not addr_str:
+            return (None, None)
+        if addr_str.startswith("["):
+            idx = addr_str.rfind("]:")
+            if idx > 0:
+                try:
+                    return (int(addr_str[idx + 2:]), None)
+                except ValueError:
+                    pass
+        host, sep, port_str = addr_str.rpartition(":")
+        if sep and ":" not in host:
+            try:
+                return (int(port_str), None)
+            except ValueError:
+                pass
+        return (None, addr_str)
+
+    def socket_event_info(args):
+        sock = args[0] if args else None
+        addr = args[1] if len(args) > 1 else None
+        try:
+            family = getattr(sock, "family", None)
+        except Exception:
+            family = None
+        if (af_unix is not None and family == af_unix) or (family is None and isinstance(addr, (str, bytes))):
+            if isinstance(addr, bytes):
+                try:
+                    u = "@" + os.fsdecode(addr[1:]) if addr.startswith(b"\x00") else os.fsdecode(addr)
+                except Exception:
+                    u = repr(addr)
+            elif isinstance(addr, str):
+                u = "@" + addr[1:] if addr.startswith("\x00") else addr
+            else:
+                u = repr(addr) if addr is not None else ""
+            return (trunc_str(u), False, None, u, "")
+        if isinstance(addr, tuple) and len(addr) >= 2:
+            raw_host = addr[0]
+            host_str = to_text_arg(raw_host).strip() if raw_host is not None else ""
+            port_val = addr[1]
+            port = port_val if (isinstance(port_val, int) and not isinstance(port_val, bool) and 0 <= port_val <= 65535) else None
+            loopback = is_loopback_host(host_str)
+            addr_str = format_host_port(host_str, port_val) if port is not None else repr(addr)
+            return (trunc_str(addr_str), loopback, port, None, host_str)
+        addr_str = trunc_str(repr(addr)) if addr is not None else ""
+        return (addr_str, False, None, None, "")
+
+    def subproc_info(args):
+        exe = to_path_str(args[0]) if args else None
+        argv = args[1] if len(args) > 1 else None
+        arg_list = []
+        if isinstance(argv, (list, tuple)):
+            if not exe and len(argv) > 0:
+                exe = to_path_str(argv[0])
+            for a in argv[1:1 + max_subproc_args]:
+                arg_list.append(trunc_str(to_text_arg(a)))
+        elif isinstance(argv, (str, bytes)):
+            arg_list.append(trunc_str(to_text_arg(argv)))
+        return (trunc_str(exe or "", 300), arg_list)
+
+    def evidence_dedup_key(ev):
+        return (
+            ev.get("reason", ""),
+            ev.get("nodeid", ""),
+            ev.get("address", ""),
+            ev.get("loopback"),
+            ev.get("executable", ""),
+            tuple(ev.get("args") or ()),
+            ev.get("detail", ""),
+        )
+
+    def add_evidence_locked(ev):
+        ev_list = state["evidence"]
+        if len(ev_list) >= max_evidence:
+            return None
+        dk = evidence_dedup_key(ev)
+        if dk in state["evidence_seen"]:
+            return None
+        state["evidence_seen"].add(dk)
+        ev_list.append(ev)
+        return ev
+
+    def resolve_pending_binds_locked():
+        pending = state["pending_binds"]
+        if not pending:
+            return
+        remaining = []
+        for item in pending:
+            sock_ref, host_str, ev_dict = item
+            sock = sock_ref()
+            if sock is None:
+                continue
+            try:
+                gsn = sock.getsockname()
+            except OSError:
+                continue
+            if isinstance(gsn, tuple) and len(gsn) >= 2 and isinstance(gsn[1], int) and gsn[1] > 0:
+                actual_port = gsn[1]
+                state["bound_ports"].add(actual_port)
+                if ev_dict is not None:
+                    ev_dict["address"] = trunc_str(format_host_port(host_str, actual_port))
+                    state["evidence_seen"] = {evidence_dedup_key(e) for e in state["evidence"]}
+            else:
+                remaining.append(item)
+        state["pending_binds"] = remaining
+
     def wrapped_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
         depth = getattr(resolve_in_wrapper, "depth", 0)
         resolve_in_wrapper.depth = depth + 1
@@ -352,6 +491,13 @@ def _ptc_install_subproc_tracer():
                             state["unresolved"].add("unresolved:" + name)
                         else:
                             state["uncacheable"].add("socket.getaddrinfo")
+                            port_str = to_text_arg(port) if port not in (None, 0, "") else ""
+                            cause = "%s:%s" % (name, port_str) if port_str else name
+                            add_evidence_locked({
+                                "reason": "socket.getaddrinfo",
+                                "nodeid": subproc_nodeid,
+                                "detail": trunc_str("%s (%s)" % (cause, type(exc).__name__)),
+                            })
                 raise
             name = host_of_getaddrinfo((host,))
             if name and not is_loopback_host(name):
@@ -359,6 +505,13 @@ def _ptc_install_subproc_tracer():
                     resolve_observed[name] = False
                 with lock:
                     state["uncacheable"].add("socket.getaddrinfo")
+                    port_str = to_text_arg(port) if port not in (None, 0, "") else ""
+                    cause = "%s:%s" % (name, port_str) if port_str else name
+                    add_evidence_locked({
+                        "reason": "socket.getaddrinfo",
+                        "nodeid": subproc_nodeid,
+                        "detail": trunc_str(cause),
+                    })
             return result
         finally:
             resolve_in_wrapper.depth = depth
@@ -476,30 +629,79 @@ def _ptc_install_subproc_tracer():
     def audit_hook(event, args):
         if done_flag[0] or getattr(probing, "depth", 0):
             return
+        if event.startswith(("socket.", "subprocess.", "os.")) and state["pending_binds"]:
+            with lock:
+                resolve_pending_binds_locked()
         if event in ("subprocess.Popen", "os.posix_spawn"):
             if event == "os.posix_spawn" and posix_spawn_from_subprocess_popen():
                 return
             exe = args[0] if args else None
             env_arg = args[3] if (event == "subprocess.Popen" and len(args) > 3) else (args[2] if (event == "os.posix_spawn" and len(args) > 2) else None)
+            exe_str, arg_list = subproc_info(args)
             if is_session_python(exe, env_arg):
                 with lock:
                     state["python_spawns"] += 1
+                    if len(state["python_spawn_ev"]) < max_evidence:
+                        state["python_spawn_ev"].append({
+                            "executable": exe_str,
+                            "args": arg_list,
+                            "nodeid": subproc_nodeid,
+                        })
             else:
                 with lock:
                     state["uncacheable"].add(event)
+                    add_evidence_locked({
+                        "reason": event,
+                        "nodeid": subproc_nodeid,
+                        "executable": exe_str,
+                        "args": arg_list,
+                    })
             return
         if event in ("os.system", "os.fork") or event.startswith("os.exec"):
             with lock:
                 state["uncacheable"].add(event)
+                if event.startswith("os.exec"):
+                    exe_str, arg_list = subproc_info(args)
+                    add_evidence_locked({
+                        "reason": event,
+                        "nodeid": subproc_nodeid,
+                        "executable": exe_str,
+                        "args": arg_list,
+                    })
+                elif event == "os.system":
+                    cmd_str = to_text_arg(args[0]) if args else ""
+                    add_evidence_locked({
+                        "reason": event,
+                        "nodeid": subproc_nodeid,
+                        "detail": trunc_str(cmd_str),
+                    })
+                else:
+                    add_evidence_locked({
+                        "reason": event,
+                        "nodeid": subproc_nodeid,
+                    })
             return
         if event == "socket.connect":
             target = connect_target(args)
             if target is None:
+                addr_str, loopback, _, _, _ = socket_event_info(args)
                 with lock:
                     state["uncacheable"].add(event)
+                    add_evidence_locked({
+                        "reason": event,
+                        "nodeid": subproc_nodeid,
+                        "address": addr_str,
+                        "loopback": loopback,
+                        "self_bound": False,
+                    })
                 return
             with lock:
                 state["loopback"].add(target)
+                if len(state["loopback_events"]) < max_evidence:
+                    dk = (target, subproc_nodeid)
+                    if dk not in state["loopback_ev_seen"]:
+                        state["loopback_ev_seen"].add(dk)
+                        state["loopback_events"].append((target, subproc_nodeid, format_host_port(target[1], target[2])))
             return
         if event in name_res_events:
             host = args[0] if args else None
@@ -516,13 +718,53 @@ def _ptc_install_subproc_tracer():
                         obs = resolve_observed.get(host, False)
                     if obs:
                         return
+                detail = to_text_arg(host) if host is not None else ""
+                if event == "socket.getaddrinfo" and len(args) > 1 and args[1] not in (None, 0, ""):
+                    detail = "%s:%s" % (detail, to_text_arg(args[1])) if detail else to_text_arg(args[1])
                 with lock:
                     state["uncacheable"].add(event)
+                    add_evidence_locked({
+                        "reason": event,
+                        "nodeid": subproc_nodeid,
+                        "detail": trunc_str(detail),
+                    })
             return
         if event in sock_addr_events:
+            if event == "socket.bind":
+                addr_str, loopback, port, unix_path, host_str = socket_event_info(args)
+                sock = args[0] if args else None
+                with lock:
+                    resolve_pending_binds_locked()
+                    if unix_path is not None:
+                        state["bound_unix"].add(unix_path)
+                    else:
+                        state["uncacheable"].add(event)
+                        if port is not None and port > 0:
+                            state["bound_ports"].add(port)
+                        ev_dict = add_evidence_locked({
+                            "reason": event,
+                            "nodeid": subproc_nodeid,
+                            "address": addr_str,
+                            "loopback": loopback,
+                            "self_bound": True,
+                        })
+                        if port == 0 and sock is not None:
+                            try:
+                                state["pending_binds"].append((weakref.ref(sock), host_str, ev_dict))
+                            except TypeError:
+                                pass
+                return
             if not (af_unix is not None and args and getattr(args[0], "family", None) == af_unix):
+                addr_str, loopback, _, _, _ = socket_event_info(args)
                 with lock:
                     state["uncacheable"].add(event)
+                    add_evidence_locked({
+                        "reason": event,
+                        "nodeid": subproc_nodeid,
+                        "address": addr_str,
+                        "loopback": loopback,
+                        "self_bound": False,
+                    })
             return
         if event not in ("open", "os.listdir", "os.scandir"):
             return
@@ -560,6 +802,9 @@ def _ptc_install_subproc_tracer():
 
     def finish_record():
         done_flag[0] = True
+        with lock:
+            resolve_pending_binds_locked()
+        unclosed = set()
         for key in list(state["loopback"]):
             family, host, port = key
             if probe_is_refused(family, host, port):
@@ -567,6 +812,34 @@ def _ptc_install_subproc_tracer():
                 state["closed_ports"].add(tok)
             else:
                 state["uncacheable"].add("socket.connect")
+                unclosed.add(key)
+        with lock:
+            if unclosed:
+                for ev_key, nid, addr_str in list(state["loopback_events"]):
+                    if ev_key in unclosed:
+                        add_evidence_locked({
+                            "reason": "socket.connect",
+                            "nodeid": nid,
+                            "address": addr_str,
+                            "loopback": True,
+                            "self_bound": False,
+                        })
+            bound_ports = state["bound_ports"]
+            bound_unix = state["bound_unix"]
+            for ev in state["evidence"]:
+                reason = ev.get("reason")
+                if reason not in ("socket.connect", "socket.bind", "socket.sendto", "socket.sendmsg"):
+                    continue
+                if reason == "socket.bind":
+                    ev["self_bound"] = True
+                    continue
+                port, unix_path = parse_port_or_unix(ev.get("address") or "")
+                if port is not None and port in bound_ports:
+                    ev["self_bound"] = True
+                elif unix_path is not None and unix_path in bound_unix:
+                    ev["self_bound"] = True
+                else:
+                    ev["self_bound"] = bool(ev.get("self_bound", False))
 
         imported = set()
         for mod in list(sys.modules.values()):
@@ -583,6 +856,9 @@ def _ptc_install_subproc_tracer():
             "pid": os.getpid(),
             "token": token,
             "pythonSpawns": state["python_spawns"],
+            "pythonSpawnDetails": list(state["python_spawn_ev"][:max_evidence]),
+            "boundPorts": sorted(state["bound_ports"]),
+            "boundUnix": sorted(state["bound_unix"]),
             "reads": sorted(rel_repo(p) for p in reads if is_repo_path(p)),
             "outputs": sorted(rel_repo(p) for p in state["outputs"] if is_repo_path(p)),
             "envReads": sorted(state["env_reads"]),
@@ -590,6 +866,7 @@ def _ptc_install_subproc_tracer():
             "closedPorts": sorted(state["closed_ports"]),
             "unresolvedHosts": sorted(state["unresolved"]),
             "uncacheableReasons": sorted(state["uncacheable"]),
+            "uncacheableEvidence": list(state["evidence"][:max_evidence]),
         }
         tmp = done_path + ".tmp"
         try:

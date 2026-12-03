@@ -29,18 +29,19 @@ type ExplainOptions struct {
 // Reason names that. An affected file keeps the usual cache reason, and Via
 // is the changed dependency that selected it.
 type ExplainEntry struct {
-	Path     string
-	Cached   bool
-	Affected bool
-	Via      string
-	Reason   string
+	Path     string                      `json:"path"`
+	Cached   bool                        `json:"cached"`
+	Affected bool                        `json:"affected,omitempty"`
+	Via      string                      `json:"via,omitempty"`
+	Reason   string                      `json:"reason"`
+	Evidence []cache.UncacheableEvidence `json:"evidence,omitempty"`
 }
 
 // ExplainReport combines per-file cache status with the exact InvokerEquivalence
 // decision used for key computation in that run environment.
 type ExplainReport struct {
-	Entries []ExplainEntry
-	Invoker InvokerEquivalence
+	Entries []ExplainEntry     `json:"entries"`
+	Invoker InvokerEquivalence `json:"invoker"`
 }
 
 // Explain inspects cacheability and miss causes for test files.
@@ -140,7 +141,10 @@ func (r *Runner) ExplainDetailed(ctx context.Context, opts ExplainOptions) (Expl
 			entries = append(entries, explainCacheEntry(st, true, affected, via, "cached"))
 			continue
 		}
-		entries = append(entries, explainCacheEntry(st, false, affected, via, diagnoseMiss(env, parsed, st)))
+		reason, evidence := diagnoseMissDetailed(env, parsed, st)
+		entry := explainCacheEntry(st, false, affected, via, reason)
+		entry.Evidence = evidence
+		entries = append(entries, entry)
 	}
 	entries = append(entries, unaffected...)
 
@@ -256,14 +260,20 @@ func closedPortMissReason(env *runEnv, st *targetState) string {
 	return strings.Join(parts, "; ")
 }
 
-func diagnoseMiss(env *runEnv, _ ParsedArgs, st *targetState) string {
+func diagnoseMiss(env *runEnv, parsed ParsedArgs, st *targetState) string {
+	reason, _ := diagnoseMissDetailed(env, parsed, st)
+	return reason
+}
+
+func diagnoseMissDetailed(env *runEnv, _ ParsedArgs, st *targetState) (string, []cache.UncacheableEvidence) {
 	relRepo := relSlashPath(env.proj.RepoRoot, st.absPath)
 	meta := env.store.LoadTestMeta(relRepo)
 	if meta == nil {
-		return "no entry for this baseKey"
+		return "no entry for this baseKey", nil
 	}
 
 	var reasons []string
+	var evidence []cache.UncacheableEvidence
 	if portReason := negativeInputMissReason(env, st); portReason != "" {
 		reasons = append(reasons, portReason)
 	}
@@ -278,11 +288,14 @@ func diagnoseMiss(env *runEnv, _ ParsedArgs, st *targetState) string {
 	}
 	if meta.UncacheableReason != "" {
 		reasons = append(reasons, meta.UncacheableReason)
+		if meta.Passed && len(meta.UncacheableEvidence) > 0 {
+			evidence = dedupAndCapEvidence(meta.UncacheableEvidence, maxUncacheableEvidence)
+		}
 	}
 	reasons = append(reasons, diffDepsAndEnv(env, st, meta)...)
 	if len(reasons) == 0 {
 		if rec, _ := env.store.LoadDeps(st.baseKey); rec == nil {
-			return "no entry for this baseKey"
+			return "no entry for this baseKey", nil
 		}
 		// Inputs still match the last pass, so the miss is the entry itself.
 		key := meta.LastPassFullKey
@@ -290,15 +303,15 @@ func diagnoseMiss(env *runEnv, _ ParsedArgs, st *targetState) string {
 			key = meta.FullKey
 		}
 		if key == "" {
-			return "cache entry missing or evicted"
+			return "cache entry missing or evicted", nil
 		}
 		entry, err := env.store.LoadEntry(key)
 		if err != nil || entry == nil {
-			return "cache entry missing or evicted"
+			return "cache entry missing or evicted", nil
 		}
-		return "cache entry missing or evicted"
+		return "cache entry missing or evicted", nil
 	}
-	return strings.Join(dedupStrings(reasons), "; ")
+	return strings.Join(dedupStrings(reasons), "; "), evidence
 }
 
 func diffBaseInputs() []string {

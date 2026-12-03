@@ -43,33 +43,34 @@ type pluginTestLocation struct {
 }
 
 type pluginFileRecord struct {
-	File               string                        `json:"file"`
-	AbsFile            string                        `json:"absFile"`
-	Tests              map[string]string             `json:"tests"`
-	TestReasons        map[string]string             `json:"testReasons,omitempty"`
-	TestLocations      map[string]pluginTestLocation `json:"testLocations,omitempty"`
-	ExpectedNodeids    []string                      `json:"expectedNodeids"`
-	Errors             []string                      `json:"errors"`
-	Crashed            bool                          `json:"crashed"`
-	DurationMs         int64                         `json:"durationMs"`
-	Output             string                        `json:"output"`
-	CollectionImports  []string                      `json:"collectionImports"`
-	SubprocImports     []string                      `json:"subprocImports,omitempty"`
-	ExecutedFuncs      []pluginExecutedFunc          `json:"executedFuncs"`
-	InstrumentedFiles  []string                      `json:"instrumentedFiles,omitempty"`
-	ProbeMode          bool                          `json:"probeMode,omitempty"`
-	Reads              []string                      `json:"reads"`
-	Outputs            []string                      `json:"outputs"`
-	ClosedPorts        []string                      `json:"closedPorts"`
-	UnresolvedHosts    []string                      `json:"unresolvedHosts"`
-	EnvReads           []string                      `json:"envReads"`
-	UncacheableReasons []string                      `json:"uncacheableReasons"`
-	StaticOnly         bool                          `json:"staticOnly"`
-	SharedProcess      bool                          `json:"sharedProcess"`
-	CollectedCount     int                           `json:"collectedCount,omitempty"`
-	CollectSkipped     bool                          `json:"collectSkipped,omitempty"`
-	CollectError       bool                          `json:"collectError,omitempty"`
-	Warnings           []pluginWarningRecord         `json:"warnings,omitempty"`
+	File                string                        `json:"file"`
+	AbsFile             string                        `json:"absFile"`
+	Tests               map[string]string             `json:"tests"`
+	TestReasons         map[string]string             `json:"testReasons,omitempty"`
+	TestLocations       map[string]pluginTestLocation `json:"testLocations,omitempty"`
+	ExpectedNodeids     []string                      `json:"expectedNodeids"`
+	Errors              []string                      `json:"errors"`
+	Crashed             bool                          `json:"crashed"`
+	DurationMs          int64                         `json:"durationMs"`
+	Output              string                        `json:"output"`
+	CollectionImports   []string                      `json:"collectionImports"`
+	SubprocImports      []string                      `json:"subprocImports,omitempty"`
+	ExecutedFuncs       []pluginExecutedFunc          `json:"executedFuncs"`
+	InstrumentedFiles   []string                      `json:"instrumentedFiles,omitempty"`
+	ProbeMode           bool                          `json:"probeMode,omitempty"`
+	Reads               []string                      `json:"reads"`
+	Outputs             []string                      `json:"outputs"`
+	ClosedPorts         []string                      `json:"closedPorts"`
+	UnresolvedHosts     []string                      `json:"unresolvedHosts"`
+	EnvReads            []string                      `json:"envReads"`
+	UncacheableReasons  []string                      `json:"uncacheableReasons"`
+	UncacheableEvidence []cache.UncacheableEvidence   `json:"uncacheableEvidence,omitempty"`
+	StaticOnly          bool                          `json:"staticOnly"`
+	SharedProcess       bool                          `json:"sharedProcess"`
+	CollectedCount      int                           `json:"collectedCount,omitempty"`
+	CollectSkipped      bool                          `json:"collectSkipped,omitempty"`
+	CollectError        bool                          `json:"collectError,omitempty"`
+	Warnings            []pluginWarningRecord         `json:"warnings,omitempty"`
 }
 
 type pluginWarningRecord struct {
@@ -127,11 +128,14 @@ const (
 	taskSavePassed
 )
 
+const maxUncacheableEvidence = 10
+
 type persistTask struct {
-	kind   persistTaskKind
-	req    persistTargetReq
-	durMs  int64
-	reason string
+	kind     persistTaskKind
+	req      persistTargetReq
+	durMs    int64
+	reason   string
+	evidence []cache.UncacheableEvidence
 }
 
 func persistRunResults(req persistRequest) (resultTally, error) {
@@ -267,20 +271,23 @@ func persistRunResults(req persistRequest) (resultTally, error) {
 
 		// Record duration even if uncacheable so slowest-first ordering learns from it.
 		if req.env.proj.Python.HasOrderRandomizer {
+			reason := "order-randomizing plugin active: " + req.env.proj.Python.OrderRandomizerName
 			tasks = append(tasks, persistTask{
-				kind:   taskSaveUncacheable,
-				req:    persistTargetReq{env: req.env, st: st},
-				durMs:  merged.durationMs,
-				reason: "order-randomizing plugin active: " + req.env.proj.Python.OrderRandomizerName,
+				kind:     taskSaveUncacheable,
+				req:      persistTargetReq{env: req.env, st: st},
+				durMs:    merged.durationMs,
+				reason:   reason,
+				evidence: []cache.UncacheableEvidence{{Reason: reason, Detail: req.env.proj.Python.OrderRandomizerName}},
 			})
 			continue
 		}
 		if merged.uncacheableReason != "" {
 			tasks = append(tasks, persistTask{
-				kind:   taskSaveUncacheable,
-				req:    persistTargetReq{env: req.env, st: st},
-				durMs:  merged.durationMs,
-				reason: merged.uncacheableReason,
+				kind:     taskSaveUncacheable,
+				req:      persistTargetReq{env: req.env, st: st},
+				durMs:    merged.durationMs,
+				reason:   merged.uncacheableReason,
+				evidence: merged.uncacheableEvidence,
 			})
 			continue
 		}
@@ -373,7 +380,7 @@ func execPersistTask(t persistTask) error {
 		_ = saveFailedMeta(t.req.env, t.req.st, t.durMs, t.reason)
 		return nil
 	case taskSaveUncacheable:
-		_ = saveUncacheableMeta(t.req.env, t.req.st, t.durMs, t.reason)
+		_ = saveUncacheableMeta(t.req.env, t.req.st, t.durMs, t.reason, t.evidence)
 		return nil
 	case taskSavePassed:
 		return persistPassedTarget(t.req)
@@ -402,28 +409,29 @@ func isUncollectedCandidate(recs []pluginFileRecord) bool {
 }
 
 type mergedFileResult struct {
-	allPassed         bool
-	missingTests      bool
-	testsPassed       int
-	testsFailed       int
-	testsSkipped      int
-	testsXFailed      int
-	testsXPassed      int
-	testsErrors       int
-	testsTotal        int
-	tests             []cache.CachedTest
-	warnings          []cache.CachedWarning
-	durationMs        int64
-	output            string
-	deps              []string
-	subprocImports    []string
-	envVars           []string
-	executedFuncs     []cache.ExecutedFunc
-	instrumentedFiles []string
-	probeMode         bool
-	uncacheableReason string
-	staticOnly        bool
-	sharedProcess     bool
+	allPassed           bool
+	missingTests        bool
+	testsPassed         int
+	testsFailed         int
+	testsSkipped        int
+	testsXFailed        int
+	testsXPassed        int
+	testsErrors         int
+	testsTotal          int
+	tests               []cache.CachedTest
+	warnings            []cache.CachedWarning
+	durationMs          int64
+	output              string
+	deps                []string
+	subprocImports      []string
+	envVars             []string
+	executedFuncs       []cache.ExecutedFunc
+	instrumentedFiles   []string
+	probeMode           bool
+	uncacheableReason   string
+	uncacheableEvidence []cache.UncacheableEvidence
+	staticOnly          bool
+	sharedProcess       bool
 }
 
 type warningDedupKey struct {
@@ -511,6 +519,7 @@ func mergeFileRecordsFiltered(recs []pluginFileRecord, parentSF map[warningDedup
 	var instSet map[string]struct{}
 	instInit := false
 	var reasonSet []string
+	var rawEvidence []cache.UncacheableEvidence
 	var outputsText []string
 	crashed := false
 
@@ -586,6 +595,9 @@ func mergeFileRecordsFiltered(recs []pluginFileRecord, parentSF map[warningDedup
 		}
 		for _, reason := range r.UncacheableReasons {
 			reasonSet = append(reasonSet, reason)
+		}
+		if len(r.UncacheableEvidence) > 0 {
+			rawEvidence = append(rawEvidence, r.UncacheableEvidence...)
 		}
 		for _, errKey := range r.Errors {
 			errorSet[errKey] = struct{}{}
@@ -675,6 +687,7 @@ func mergeFileRecordsFiltered(recs []pluginFileRecord, parentSF map[warningDedup
 		sort.Strings(reasonSet)
 		res.uncacheableReason = strings.Join(dedupStrings(reasonSet), ", ")
 	}
+	res.uncacheableEvidence = dedupAndCapEvidence(rawEvidence, maxUncacheableEvidence)
 
 	res.deps = mapKeysSorted(depSet)
 	res.subprocImports = mapKeysSorted(subprocImportSet)
@@ -853,7 +866,7 @@ func persistPassedTarget(in persistTargetReq) error {
 	// be noticed as "changed during the run" even when this file did not
 	// execute that function.
 	if reason := in.window.rejectModule(env, st, wholeHashes, in.postMemo); reason != "" {
-		return saveUncacheableMeta(env, st, in.merged.durationMs, reason)
+		return saveUncacheableMeta(env, st, in.merged.durationMs, reason, []cache.UncacheableEvidence{{Reason: reason}})
 	}
 
 	variant := cache.DepVariant{
@@ -1189,21 +1202,88 @@ func writeWholeBodies(bodies map[string]string, bodyKey func(file, qual string) 
 	}
 }
 
-func saveUncacheableMeta(env *runEnv, st *targetState, durMs int64, reason string) error {
+func saveUncacheableMeta(env *runEnv, st *targetState, durMs int64, reason string, evidence []cache.UncacheableEvidence) error {
 	relTest := relSlashPath(env.proj.RepoRoot, st.absPath)
 	meta := cache.TestFileMeta{
-		TestFile:          relTest,
-		BaseKey:           st.baseKey,
-		Passed:            true,
-		LastDurationMs:    durMs,
-		UncacheableReason: reason,
-		UpdatedAt:         time.Now().UTC(),
+		TestFile:            relTest,
+		BaseKey:             st.baseKey,
+		Passed:              true,
+		LastDurationMs:      durMs,
+		UncacheableReason:   reason,
+		UncacheableEvidence: dedupAndCapEvidence(evidence, maxUncacheableEvidence),
+		UpdatedAt:           time.Now().UTC(),
 	}
 	if err := env.store.SaveTestMeta(meta); err != nil {
 		return err
 	}
 	env.queueIndexMeta(st.baseKey, relTest, &meta)
 	return nil
+}
+
+type evidenceDedupKey struct {
+	reason     string
+	nodeid     string
+	address    string
+	hasLoop    bool
+	loopback   bool
+	hasSelf    bool
+	selfBound  bool
+	executable string
+	args       string
+	detail     string
+}
+
+func dedupAndCapEvidence(items []cache.UncacheableEvidence, limit int) []cache.UncacheableEvidence {
+	if len(items) == 0 || limit <= 0 {
+		return nil
+	}
+	seen := make(map[evidenceDedupKey]struct{}, len(items))
+	out := make([]cache.UncacheableEvidence, 0, minInt(len(items), limit))
+	for _, it := range items {
+		if it.Reason == "" {
+			continue
+		}
+		k := evidenceDedupKey{
+			reason:     it.Reason,
+			nodeid:     it.NodeID,
+			address:    it.Address,
+			executable: it.Executable,
+			args:       strings.Join(it.Args, "\x00"),
+			detail:     it.Detail,
+		}
+		if it.Loopback != nil {
+			k.hasLoop = true
+			k.loopback = *it.Loopback
+		}
+		if it.SelfBound != nil {
+			k.hasSelf = true
+			k.selfBound = *it.SelfBound
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		cp := it
+		if it.Loopback != nil {
+			v := *it.Loopback
+			cp.Loopback = &v
+		}
+		if it.SelfBound != nil {
+			v := *it.SelfBound
+			cp.SelfBound = &v
+		}
+		if len(it.Args) > 0 {
+			cp.Args = append([]string(nil), it.Args...)
+		}
+		out = append(out, cp)
+		if len(out) >= limit {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // inputsUnchanged reports whether the file's current fullKey is the one its cached

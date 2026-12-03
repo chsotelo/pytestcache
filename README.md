@@ -66,7 +66,7 @@ PTC_DISABLE=1 ptc pytest                  # plain pytest, no cache
 | Command | What it does |
 | --- | --- |
 | `ptc pytest [--no-revalidate] [--changed <base>] [pytest args] [paths...]` | Run pytest with the per-file cache. Exit code matches pytest. A cache hit is re-run with probability `revalidateRate` (default 0.02; `0` disables; `--no-revalidate` disables it for one run) and marked `(revalidated)`. |
-| `ptc explain [--changed <base>] [pytest args] [paths...]` | For each discovered file print `cached` or why it is not. Does not run pytest. With `--changed`, each file is `affected via <path>` or `not affected`. |
+| `ptc explain [--json] [--changed <base>] [pytest args] [paths...]` | For each discovered file print `cached` or why it is not, including recorded uncacheable evidence. Does not run pytest. `--json` outputs the structured report. With `--changed`, each file is `affected via <path>` or `not affected`. |
 | `ptc verify [pytest args] [paths...]` | Run the selected files for real, ignoring the cache, and compare each outcome with the entry that would have been replayed. A cached pass that now fails is quarantined. Exits 0 only when nothing is stale and nothing failed. |
 | `ptc quarantine [--clear <file>] [--clear --all]` | List quarantined files with date and reason. `--clear <file>` releases one; `--clear --all` releases all. |
 | `ptc log [-n <runs>] [--anomalies] [--repo <path>] [--json]` | Print the run log (default last 20) as a table. `--anomalies` keeps flagged runs, `--repo` one repository, `--json` the raw lines. |
@@ -239,6 +239,14 @@ Test outcomes, failing ids and per-test warnings match plain pytest. The count o
 ## Troubleshooting
 
 `ptc log` prints the reason on every passthrough row (the same text `ptc doctor` gives: the unsupported option and where it came from, an incompatible environment, a missing plugin, or `PTC_DISABLE`). `--json` includes it as `passthrough_reason`. Rows written before this field existed stay readable and show no reason.
+
+When a passing file is not cached for an uncacheable reason (such as `socket.connect`, `socket.bind`, `subprocess.Popen`, or `subprocess.untraced`), `ptc explain <file>` prints up to 10 distinct evidence lines from its last run below the summary line:
+
+- **Sockets:** the address (`host:port` or Unix socket path), whether it is `loopback` or `non-loopback`, whether the port or path was `self-bound` by the test process or one of its traced children during the run, and the running test node id (`in <nodeid>`).
+- **Subprocesses:** the executable and first arguments (up to 5), plus any untraced reason detail and the test node id.
+- **Other reasons:** the identifying cause (such as host/port for `socket.getaddrinfo`, command for `os.system`, or modified path) and the test node id.
+
+`ptc explain --json` returns the same entries and `evidence` array in JSON (`entries[].evidence[]`). Files whose last run was cached or failed, and metadata written before evidence recording was added, print as before without extra evidence lines.
 
 ## Compatibility matrix
 

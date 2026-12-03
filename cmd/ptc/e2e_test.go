@@ -1634,6 +1634,15 @@ def test_nonloopback_stays_uncacheable():
 	}
 	assertCachedCounts(t, outFar2, 0, 1)
 	assertCachedFileStatus(t, outFar2, "test_nonloopback.py", false)
+
+	explainFar, explainFarCode := runCmd(t, ptcBin, []string{"explain", "tests/test_nonloopback.py"}, proj, env)
+	if explainFarCode != 0 || !strings.Contains(explainFar, "192.0.2.1:9") || !strings.Contains(explainFar, "non-loopback") || !strings.Contains(explainFar, "tests/test_nonloopback.py::test_nonloopback_stays_uncacheable") {
+		t.Fatalf("explain non-loopback missing evidence (code=%d):\n%s", explainFarCode, explainFar)
+	}
+	explainFarJSON, explainFarJSONCode := runCmd(t, ptcBin, []string{"explain", "--json", "tests/test_nonloopback.py"}, proj, env)
+	if explainFarJSONCode != 0 || !strings.Contains(explainFarJSON, `"address": "192.0.2.1:9"`) || !strings.Contains(explainFarJSON, `"loopback": false`) {
+		t.Fatalf("explain --json non-loopback unexpected (code=%d):\n%s", explainFarJSONCode, explainFarJSON)
+	}
 }
 
 // runIncrementalDiscoveryE2E checks that editing a test file re-collects only

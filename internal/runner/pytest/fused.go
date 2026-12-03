@@ -417,8 +417,8 @@ func (r *Runner) tryFusedDiscoverAndRun(ctx context.Context, env *runEnv, workDi
 			releaseSem()
 			releaseDiscLock()
 			env.trace.SetMode(runlog.ModePassthrough)
-			passCode, passErr := runPytestPassthrough(ctx, opts.WorkDir, stripPTCFlags(opts.Args), opts.Stdout, opts.Stderr)
-			env.trace.SetPytestExit(passCode)
+			env.trace.SetPassthroughReason("junitxml plugin instance was not found")
+			passCode, passErr := finishPassthrough(ctx, opts)
 			if passErr != nil {
 				return maxInt(passCode, 1), true, passErr
 			}

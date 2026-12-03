@@ -116,6 +116,9 @@ type Record struct {
 	SavedS     float64        `json:"saved_s"`
 	Anomalies  []Anomaly      `json:"anomalies"`
 	Error      string         `json:"error,omitempty"`
+	// PassthroughReason is why a run was handed to plain pytest. Empty on a
+	// served run and on rows written before the field existed.
+	PassthroughReason string `json:"passthrough_reason,omitempty"`
 }
 
 // ReadInvoker returns who started ptc according to PTC_INVOKED_BY; unknown values count as direct.

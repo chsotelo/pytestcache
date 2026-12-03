@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/chsotelo/pytestcache/internal/config"
+	"github.com/chsotelo/pytestcache/internal/fingerprint"
 )
 
 // BypassDetail identifies the first unsupported option (or node id) that caused
@@ -36,7 +37,12 @@ type ParsedArgs struct {
 	// JUnitXML is the path of --junit-xml / --junitxml. It is output only:
 	// not part of the cache key. A full hit still has to write every cached
 	// testcase into that file.
-	JUnitXML       string
+	JUnitXML string
+	// Timeout and TimeoutMethod come from pytest-timeout. A timeout turns a
+	// pass into a failure, so both join CacheableFlags. They are forwarded
+	// only to processes that execute tests, never to a collect-only walk.
+	Timeout        string
+	TimeoutMethod  string
 	Positionals    []string
 	CacheableFlags []string
 	DiscoveryFlags []string
@@ -158,6 +164,10 @@ func ParseArgsDetailed(addopts []string, addoptsSource, envAddopts string, cliAr
 			out.ImportMode = target.ImportMode
 			out.ReportChars = target.ReportChars
 			out.JUnitXML = target.JUnitXML
+			out.Timeout = target.Timeout
+			out.TimeoutMethod = target.TimeoutMethod
+			out.CacheableFlags = append(out.CacheableFlags, target.CacheableFlags...)
+			out.ZygoteFlags = append(out.ZygoteFlags, target.ZygoteFlags...)
 			out.Changed = target.Changed
 			out.ChangedSince = target.ChangedSince
 			out.ChangedMissing = target.ChangedMissing
@@ -214,6 +224,12 @@ func DiagnoseProjectServe(workDir string, pyCfg PytestConfig, pyEnv PythonEnv, c
 			Reason: fmt.Sprintf("option %q from %s requires pytest-xdist (not installed)", opt, src),
 		}
 	}
+	if opt, src := findMissingTimeoutOption(pyCfg.AddOpts, addoptsSrc, os.Getenv("PYTEST_ADDOPTS"), cliArgs, pyEnv); opt != "" {
+		return ServeDiagnosis{
+			Served: false,
+			Reason: fmt.Sprintf("option %q from %s requires pytest-timeout (not installed)", opt, src),
+		}
+	}
 	return ServeDiagnosis{
 		Served: true,
 		Reason: "served by ptc",
@@ -261,6 +277,86 @@ func findMissingXdistOption(addopts []string, addoptsSource, envAddopts string, 
 		return opt, src
 	}
 	return check(cliArgs, "command line")
+}
+
+func findMissingTimeoutOption(addopts []string, addoptsSource, envAddopts string, cliArgs []string, pyEnv PythonEnv) (string, string) {
+	if len(pyEnv.InstalledPackages) == 0 || hasInstalledPackage(pyEnv.InstalledPackages, "pytest_timeout-", "pytest-timeout-") {
+		return "", ""
+	}
+	envTokens := splitShellWords(envAddopts)
+	check := func(tokens []string, src string) (string, string) {
+		for i := 0; i < len(tokens); i++ {
+			arg := tokens[i]
+			if arg == "--" {
+				break
+			}
+			name, _, hasEq := strings.Cut(arg, "=")
+			if !isTimeoutOption(name) {
+				continue
+			}
+			if !hasEq && i+1 < len(tokens) && !strings.HasPrefix(tokens[i+1], "-") {
+				return arg + " " + tokens[i+1], src
+			}
+			return arg, src
+		}
+		return "", ""
+	}
+	if opt, src := check(addopts, addoptsSource); opt != "" {
+		return opt, src
+	}
+	if opt, src := check(envTokens, "PYTEST_ADDOPTS"); opt != "" {
+		return opt, src
+	}
+	return check(cliArgs, "command line")
+}
+
+// passthroughReason is the text DiagnoseProjectServe would give for this
+// invocation. The run log stores it so `ptc log` can say why.
+func passthroughReason(workDir string, cliArgs []string) string {
+	repoRoot := fingerprint.FindRepoRoot(resolveRealPath(workDir))
+	pyCfg := LoadPytestConfig(workDir, repoRoot)
+	return DiagnoseProjectServe(workDir, pyCfg, PythonEnv{}, true, "", cliArgs).Reason
+}
+
+// findMissingPluginOption reports the first xdist or timeout option whose
+// plugin is not installed. Empty InstalledPackages means the environment
+// could not be listed; that case is not treated as missing.
+func findMissingPluginOption(env *runEnv, cliArgs []string) (string, string) {
+	if env == nil {
+		return "", ""
+	}
+	pyCfg := env.proj.PytestCfg
+	src := formatAddoptsSource(env.proj.ProjectRoot, pyCfg.ConfigFile)
+	py := env.proj.Python
+	if opt, from := findMissingXdistOption(pyCfg.AddOpts, src, os.Getenv("PYTEST_ADDOPTS"), cliArgs, py); opt != "" {
+		return opt, from
+	}
+	return findMissingTimeoutOption(pyCfg.AddOpts, src, os.Getenv("PYTEST_ADDOPTS"), cliArgs, py)
+}
+
+func missingPluginFor(opt string) string {
+	name, _, _ := strings.Cut(opt, "=")
+	name, _, _ = strings.Cut(name, " ")
+	if isTimeoutOption(name) {
+		return "pytest-timeout"
+	}
+	return "pytest-xdist"
+}
+
+func isTimeoutOption(name string) bool {
+	switch name {
+	case "--timeout", "--timeout-method", "--timeout_method":
+		return true
+	}
+	return false
+}
+
+func validTimeoutMethod(val string) bool {
+	switch val {
+	case "signal", "thread":
+		return true
+	}
+	return false
 }
 
 func hasInstalledPackage(pkgs []string, prefixes ...string) bool {
@@ -462,6 +558,31 @@ func parseOption(out *ParsedArgs, args []string, i int) (int, bool) {
 		return nextI, true
 	}
 
+	// pytest-timeout. The value changes outcomes, so it joins the cache key.
+	// DiscoveryFlags stay empty: a collect-only walk must not start timers.
+	if name == "--timeout" {
+		val, nextI, ok := takeFlagValue(args, i, eqVal, hasEq)
+		if !ok || !validTimeoutValue(val) {
+			return nextI, false
+		}
+		out.Timeout = val
+		flag := "--timeout=" + val
+		out.CacheableFlags = append(out.CacheableFlags, flag)
+		out.ZygoteFlags = append(out.ZygoteFlags, flag)
+		return nextI, true
+	}
+	if name == "--timeout-method" || name == "--timeout_method" {
+		val, nextI, ok := takeFlagValue(args, i, eqVal, hasEq)
+		if !ok || !validTimeoutMethod(val) {
+			return nextI, false
+		}
+		out.TimeoutMethod = val
+		flag := "--timeout-method=" + val
+		out.CacheableFlags = append(out.CacheableFlags, flag)
+		out.ZygoteFlags = append(out.ZygoteFlags, flag)
+		return nextI, true
+	}
+
 	// --dist loadfile|load|loadscope (xdist: not part of cache key)
 	if name == "--dist" {
 		val, nextI, ok := takeFlagValue(args, i, eqVal, hasEq)
@@ -500,6 +621,18 @@ func takeShortOrEqValue(args []string, i int, flag, eqVal string, hasEq bool) (s
 		return "", i, false
 	}
 	return args[i+1], i + 1, true
+}
+
+func validTimeoutValue(val string) bool {
+	if val == "" {
+		return false
+	}
+	for _, c := range val {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func parseWorkersValue(val string) (int, bool) {

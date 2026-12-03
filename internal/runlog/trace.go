@@ -30,6 +30,19 @@ func (t *Trace) SetRepo(root, id string) {
 	t.rec.RepoRoot, t.rec.RepoID = root, id
 }
 
+// SetPassthroughReason records why the run was handed to plain pytest.
+// The text is the one DiagnoseProjectServe produces.
+func (t *Trace) SetPassthroughReason(reason string) {
+	if t == nil || reason == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.rec.PassthroughReason == "" {
+		t.rec.PassthroughReason = reason
+	}
+}
+
 // SetMode records how the invocation is being served.
 func (t *Trace) SetMode(mode Mode) {
 	if t == nil {

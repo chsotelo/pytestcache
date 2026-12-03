@@ -135,11 +135,10 @@ func (r *Runner) RunTests(ctx context.Context, opts RunOptions) (int, error) {
 			opts.Trace.SetMode(runlog.ModeDisabled)
 		}
 		if config.IsDisabled() {
-			code, err := runPytestPassthrough(ctx, opts.WorkDir, stripPTCFlags(opts.Args), opts.Stdout, opts.Stderr)
 			if opts.Trace != nil {
-				opts.Trace.SetPytestExit(code)
+				opts.Trace.SetPassthroughReason(passthroughReason(opts.WorkDir, opts.Args))
 			}
-			return code, err
+			return finishPassthrough(ctx, opts)
 		}
 	}
 
@@ -150,12 +149,9 @@ func (r *Runner) RunTests(ctx context.Context, opts RunOptions) (int, error) {
 	if parsed.BypassCache {
 		if opts.Trace != nil {
 			opts.Trace.SetMode(runlog.ModePassthrough)
+			opts.Trace.SetPassthroughReason(passthroughReason(opts.WorkDir, opts.Args))
 		}
-		code, err := runPytestPassthrough(ctx, opts.WorkDir, stripPTCFlags(opts.Args), opts.Stdout, opts.Stderr)
-		if opts.Trace != nil {
-			opts.Trace.SetPytestExit(code)
-		}
-		return code, err
+		return finishPassthrough(ctx, opts)
 	}
 
 	env, err := prepareRunEnvWithOptions(workDir, opts.Stderr, opts.CacheBaseDirOverride, opts.PythonOverride, opts.InCanary)
@@ -165,6 +161,16 @@ func (r *Runner) RunTests(ctx context.Context, opts RunOptions) (int, error) {
 	defer func() { _ = env.fileCache.Save() }()
 	env.inCanary = opts.InCanary
 	env.attachTrace(opts.Trace)
+
+	if !opts.InCanary {
+		if opt, src := findMissingPluginOption(env, opts.Args); opt != "" {
+			if opts.Trace != nil {
+				opts.Trace.SetMode(runlog.ModePassthrough)
+				opts.Trace.SetPassthroughReason(fmt.Sprintf("option %q from %s requires %s (not installed)", opt, src, missingPluginFor(opt)))
+			}
+			return finishPassthrough(ctx, opts)
+		}
+	}
 
 	if !opts.SkipCompatCheck && !opts.InCanary {
 		if reason := checkCompatibility(ctx, env); reason != "" {
@@ -182,9 +188,8 @@ func (r *Runner) RunTests(ctx context.Context, opts RunOptions) (int, error) {
 				fmt.Fprintf(opts.Stderr, "ptc: warning: %s; running plain pytest uncached\n", reason)
 			}
 			env.trace.SetMode(runlog.ModeFallback)
-			code, passErr := runPytestPassthrough(ctx, opts.WorkDir, stripPTCFlags(opts.Args), opts.Stdout, opts.Stderr)
-			env.trace.SetPytestExit(code)
-			return code, passErr
+			env.trace.SetPassthroughReason("environment incompatible (" + reason + ")")
+			return finishPassthrough(ctx, opts)
 		}
 	}
 
@@ -259,9 +264,8 @@ func (r *Runner) finishAfterDiscovery(ctx context.Context, env *runEnv, parsed P
 			return 5, nil
 		}
 		env.trace.SetMode(runlog.ModePassthrough)
-		code, err := runPytestPassthrough(ctx, opts.WorkDir, stripPTCFlags(opts.Args), opts.Stdout, opts.Stderr)
-		env.trace.SetPytestExit(code)
-		return code, err
+		env.trace.SetPassthroughReason("no cacheable files collected")
+		return finishPassthrough(ctx, opts)
 	}
 
 	hashStart := time.Now()
@@ -304,9 +308,8 @@ func (r *Runner) finishAfterDiscovery(ctx context.Context, env *runEnv, parsed P
 			releaseAll(guards)
 			guards = nil
 			env.trace.SetMode(runlog.ModePassthrough)
-			code, passErr := runPytestPassthrough(ctx, opts.WorkDir, stripPTCFlags(opts.Args), opts.Stdout, opts.Stderr)
-			env.trace.SetPytestExit(code)
-			return code, passErr
+			env.trace.SetPassthroughReason("session warnings not yet observed")
+			return finishPassthrough(ctx, opts)
 		}
 		warmWarnings = append(warmWarnings, sessWarns.Warnings...)
 		warmWarnings = append(warmWarnings, disc.UncollectedWarnings...)
@@ -348,8 +351,8 @@ func (r *Runner) finishAfterDiscovery(ctx context.Context, env *runEnv, parsed P
 			// wrote is missing the cached tests. Rerun the selection with
 			// plain pytest. That run owns the file.
 			env.trace.SetMode(runlog.ModePassthrough)
-			code, passErr := runPytestPassthrough(ctx, opts.WorkDir, stripPTCFlags(opts.Args), opts.Stdout, opts.Stderr)
-			env.trace.SetPytestExit(code)
+			env.trace.SetPassthroughReason("junitxml plugin instance was not found")
+			code, passErr := finishPassthrough(ctx, opts)
 			if passErr != nil {
 				return maxInt(code, 1), passErr
 			}

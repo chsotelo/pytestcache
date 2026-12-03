@@ -133,15 +133,26 @@ func printRunTable(w io.Writer, runs []runlog.LoggedRun) {
 		return
 	}
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "TIME (UTC)\tREPO\tVIA\tMODE\tCACHED/RUN/ALL\tDURATION\tEXIT\tSAVED\tANOMALIES")
+	fmt.Fprintln(tw, "TIME (UTC)\tREPO\tVIA\tMODE\tCACHED/RUN/ALL\tDURATION\tEXIT\tSAVED\tANOMALIES\tREASON")
 	for _, r := range runs {
 		rec := r.Record
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d/%d/%d\t%s\t%d\t%.1fs\t%s\n",
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d/%d/%d\t%s\t%d\t%.1fs\t%s\t%s\n",
 			rec.Time, filepath.Base(rec.RepoRoot), rec.InvokedBy, rec.Mode,
 			rec.Files.Cached, rec.Files.Run, rec.Files.Discovered,
-			formatLogDuration(rec.DurationMs), rec.PTCExit, rec.SavedS, joinAnomalyCodes(rec.Anomalies))
+			formatLogDuration(rec.DurationMs), rec.PTCExit, rec.SavedS,
+			joinAnomalyCodes(rec.Anomalies), formatPassthroughReason(rec))
 	}
 	_ = tw.Flush()
+}
+
+func formatPassthroughReason(rec runlog.Record) string {
+	if rec.Mode != runlog.ModePassthrough && rec.Mode != runlog.ModeDisabled && rec.Mode != runlog.ModeFallback {
+		return "-"
+	}
+	if rec.PassthroughReason == "" {
+		return "-"
+	}
+	return rec.PassthroughReason
 }
 
 func formatLogDuration(ms int64) string {

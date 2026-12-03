@@ -11,6 +11,17 @@ import (
 	"github.com/chsotelo/pytestcache/internal/integrate"
 )
 
+// finishPassthrough runs plain pytest and records its exit on the run log.
+// Every path that hands the run off calls this, so the stored row always has
+// both the reason (set by the caller) and the pytest exit code.
+func finishPassthrough(ctx context.Context, opts RunOptions) (int, error) {
+	code, err := runPytestPassthrough(ctx, opts.WorkDir, stripPTCFlags(opts.Args), opts.Stdout, opts.Stderr)
+	if opts.Trace != nil {
+		opts.Trace.SetPytestExit(code)
+	}
+	return code, err
+}
+
 func runPytestPassthrough(ctx context.Context, workDir string, args []string, stdout, stderr io.Writer) (int, error) {
 	workAbs := resolveRealPath(workDir)
 	repoRoot := findRepoRootSafe(workAbs)

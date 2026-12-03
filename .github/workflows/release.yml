@@ -35,7 +35,7 @@ jobs:
       - name: Provision venv
         run: |
           python -m venv .venv-ci
-          .venv-ci/bin/python -m pip install "${{ matrix.pytest-spec }}" pytest-xdist
+          .venv-ci/bin/python -m pip install "${{ matrix.pytest-spec }}" pytest-xdist pytest-timeout
 
       - name: Vet and test
         env:

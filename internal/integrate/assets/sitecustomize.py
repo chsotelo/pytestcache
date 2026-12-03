@@ -35,7 +35,10 @@ _EQ_OR_NEXT_FLAGS = frozenset([
     "--durations-min",
     "--junit-xml",
     "--junitxml",
+    "--timeout",
 ])
+
+_TIMEOUT_METHOD_FLAGS = frozenset(["--timeout-method", "--timeout_method"])
 
 _SUPPORTED_DIST = frozenset(["loadfile", "load", "loadscope"])
 
@@ -237,6 +240,15 @@ def _args_supported(args):
             xdist_ok[0] = _has_module_spec("xdist")
         return xdist_ok[0]
 
+    timeout_checked = [False]
+    timeout_ok = [False]
+
+    def _has_timeout():
+        if not timeout_checked[0]:
+            timeout_checked[0] = True
+            timeout_ok[0] = _has_module_spec("pytest_timeout")
+        return timeout_ok[0]
+
     i = 0
     n = len(args)
     while i < n:
@@ -297,6 +309,20 @@ def _args_supported(args):
             prefix = "--numprocesses" if name == "--numprocesses" else "-n"
             val, next_i, ok = _take_short_or_eq_value(args, i, prefix, eq_val, has_eq)
             if not ok or not _is_valid_workers_value(val) or not _has_xdist():
+                return False
+            i = next_i + 1
+            continue
+
+        if name == "--timeout":
+            val, next_i, ok = _take_flag_value(args, i, eq_val, has_eq)
+            if not ok or not val.isdigit() or not _has_timeout():
+                return False
+            i = next_i + 1
+            continue
+
+        if name in _TIMEOUT_METHOD_FLAGS:
+            val, next_i, ok = _take_flag_value(args, i, eq_val, has_eq)
+            if not ok or val not in ("signal", "thread") or not _has_timeout():
                 return False
             i = next_i + 1
             continue

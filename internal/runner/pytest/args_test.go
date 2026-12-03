@@ -135,6 +135,91 @@ func TestParseArgsStrictAndDisablePluginFlagsCacheable(t *testing.T) {
 	}
 }
 
+func TestParseArgsTimeoutSpellings(t *testing.T) {
+	cases := []struct {
+		name    string
+		addopts []string
+		cli     []string
+		want    []string
+		timeout string
+		method  string
+	}{
+		{"eq", nil, []string{"--timeout=30"}, []string{"--timeout=30"}, "30", ""},
+		{"next", nil, []string{"--timeout", "5", "tests/"}, []string{"--timeout=5"}, "5", ""},
+		{"method-eq", nil, []string{"--timeout-method=thread"}, []string{"--timeout-method=thread"}, "", "thread"},
+		{"method-next", nil, []string{"--timeout-method", "signal"}, []string{"--timeout-method=signal"}, "", "signal"},
+		{"old-spelling", nil, []string{"--timeout_method=thread"}, []string{"--timeout-method=thread"}, "", "thread"},
+		{"ini-addopts", []string{"--timeout=30", "--timeout-method=signal"}, []string{"-q"}, []string{"--timeout=30", "--timeout-method=signal"}, "30", "signal"},
+	}
+	for _, tc := range cases {
+		got := ParseArgs(tc.addopts, tc.cli)
+		if got.BypassCache {
+			t.Errorf("%s: expected served, got bypass %+v", tc.name, got.BypassDetail)
+		}
+		if !reflect.DeepEqual(got.CacheableFlags, tc.want) {
+			t.Errorf("%s: CacheableFlags = %v, want %v", tc.name, got.CacheableFlags, tc.want)
+		}
+		if len(got.DiscoveryFlags) != 0 {
+			t.Errorf("%s: timeout must not reach discovery flags: %v", tc.name, got.DiscoveryFlags)
+		}
+		if got.Timeout != tc.timeout || got.TimeoutMethod != tc.method {
+			t.Errorf("%s: timeout=%q method=%q", tc.name, got.Timeout, got.TimeoutMethod)
+		}
+	}
+
+	env := ParseArgsDetailed(nil, "pytest.ini addopts", "--timeout=30 --timeout_method=thread", nil)
+	wantEnv := []string{"--timeout=30", "--timeout-method=thread"}
+	if env.BypassCache || env.Timeout != "30" || env.TimeoutMethod != "thread" || !reflect.DeepEqual(env.CacheableFlags, wantEnv) || !reflect.DeepEqual(env.ZygoteFlags, wantEnv) {
+		t.Fatalf("PYTEST_ADDOPTS timeout: %+v", env)
+	}
+	badEnv := ParseArgsDetailed(nil, "pytest.ini addopts", "--timeout=nope", nil)
+	if !badEnv.BypassCache || badEnv.BypassDetail.Source != "PYTEST_ADDOPTS" {
+		t.Fatalf("bad PYTEST_ADDOPTS source: %+v", badEnv.BypassDetail)
+	}
+	if env.BypassDetail.Source != "" && env.BypassDetail.Source != "PYTEST_ADDOPTS" {
+		t.Fatalf("env source: %+v", env.BypassDetail)
+	}
+
+	for _, args := range [][]string{{"--timeout"}, {"--timeout="}, {"--timeout=1.5"}, {"--timeout-method=fork"}, {"--timeout_method", "process"}} {
+		got := ParseArgs(nil, args)
+		if !got.BypassCache {
+			t.Errorf("ParseArgs(%v) expected passthrough", args)
+		}
+	}
+
+	// The value is part of the key, so two timeouts do not share entries.
+	a := ParseArgs(nil, []string{"--timeout=30"})
+	b := ParseArgs(nil, []string{"--timeout=1"})
+	if reflect.DeepEqual(a.CacheableFlags, b.CacheableFlags) {
+		t.Fatal("different timeout values must not share CacheableFlags")
+	}
+}
+
+func TestDiagnoseTimeoutRequiresPlugin(t *testing.T) {
+	dir := t.TempDir()
+	pyCfg := PytestConfig{ConfigFile: filepath.Join(dir, "pytest.ini"), RootDir: dir, AddOpts: []string{"--timeout=30"}}
+	pyEnv := PythonEnv{PytestVersion: "8.4.2", InstalledPackages: []string{"pytest-8.4.2.dist-info"}}
+	t.Setenv("PYTEST_ADDOPTS", "")
+	t.Setenv("PTC_DISABLE", "")
+
+	diag := DiagnoseProjectServe(dir, pyCfg, pyEnv, true, "", nil)
+	if diag.Served || !strings.Contains(diag.Reason, `"--timeout=30"`) || !strings.Contains(diag.Reason, "pytest-timeout") || !strings.Contains(diag.Reason, "pytest.ini addopts") {
+		t.Fatalf("missing timeout plugin: %+v", diag)
+	}
+
+	with := pyEnv
+	with.InstalledPackages = append(with.InstalledPackages, "pytest_timeout-2.3.1.dist-info")
+	served := DiagnoseProjectServe(dir, pyCfg, with, true, "", nil)
+	if !served.Served {
+		t.Fatalf("timeout with plugin installed must be served: %+v", served)
+	}
+
+	cli := DiagnoseProjectServe(dir, PytestConfig{RootDir: dir}, pyEnv, true, "", []string{"--timeout-method", "signal"})
+	if cli.Served || !strings.Contains(cli.Reason, "command line") || !strings.Contains(cli.Reason, "pytest-timeout") {
+		t.Fatalf("cli timeout without plugin: %+v", cli)
+	}
+}
+
 func TestDiagnoseProjectServeSources(t *testing.T) {
 	dir := t.TempDir()
 	pyCfg := PytestConfig{
